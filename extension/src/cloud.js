@@ -195,9 +195,26 @@ function migrateLegacy(api) {
 
 // ── Image preparation ─────────────────────────────────────────────────────────
 
+/** Settings for a public render: the user's export resolution and quality,
+ *  but always an sRGB JPEG without EXIF or GPS, since a public gallery is
+ *  viewed in any browser by anyone. An "Original" (null) long edge is capped to
+ *  the gallery's web size so full-sensor files aren't pushed. */
+export function publicRenderSettings(defaults, webEdge) {
+  return {
+    ...defaults,
+    format: "image/jpeg",
+    longEdge: defaults.longEdge != null ? defaults.longEdge : webEdge,
+    colorSpace: "srgb",
+    includeMetadata: false,
+    includeLocation: false,
+  };
+}
+
 /**
  * Build the upload-ready images for every source photo, as
- * [{ photo, photoId, web, thumb, width, height }].
+ * [{ photo, photoId, web, thumb, width, height, fellBack }]. `web` is null
+ * for a photo with neither a render nor a preview; `fellBack` marks a public
+ * photo that went out at preview size because its render failed.
  *
  * PUBLIC galleries render each photo through the core export pipeline
  * (api.export.renderPhotos) at the user's export resolution/quality, so the
@@ -206,18 +223,20 @@ function migrateLegacy(api) {
  * render) use the fast catalog preview, which is all a pick/reject pass needs.
  */
 async function prepareImages(api, { kind, source, webEdge, quality, exportSettings, getBlob, onProgress }) {
-  const items = source.map((p) => ({ photo: p, photoId: newPhotoId(), web: null, thumb: null, width: 0, height: 0 }));
+  const items = source.map((p) => ({ photo: p, photoId: newPhotoId(), web: null, thumb: null, width: 0, height: 0, fellBack: false }));
   const total = source.length;
 
   // Full-resolution render for public portfolios (one WebGL context for the batch).
+  const wantsRender = kind === "public" && !!api.export && !!exportSettings;
   let renderedById = null;
-  if (kind === "public" && api.export && exportSettings) {
+  if (wantsRender) {
     try {
       const rendered = await api.export.renderPhotos(source, exportSettings, (p) =>
         onProgress && onProgress(p.done, total, "render"));
       renderedById = new Map((rendered || []).map((r) => [r.photo.id, r]));
-    } catch {
-      renderedById = null; // fall through to the preview path below
+    } catch (e) {
+      console.warn("[web-tools] full-resolution render failed; publishing previews:", e);
+      renderedById = null;
     }
   }
 
@@ -232,6 +251,7 @@ async function prepareImages(api, { kind, source, webEdge, quality, exportSettin
       // Preview path: downscale the catalog preview to the configured web size.
       const src = await getBlob(p);
       if (src) { const web = await encodeJpeg(src, webEdge, quality); webBlob = web.blob; width = web.w; height = web.h; }
+      it.fellBack = wantsRender && !!webBlob;
     }
     if (webBlob) {
       it.web = webBlob; it.width = width; it.height = height;
@@ -245,8 +265,10 @@ async function prepareImages(api, { kind, source, webEdge, quality, exportSettin
 }
 
 /**
- * Build + upload a gallery directly to the Worker.
- * @returns the full project (with token) on success.
+ * Build + upload a gallery directly to the Worker. Photos with no image are
+ * left out of it.
+ * @returns { project, fallback, skipped }: the full project (with token), how
+ *   many public photos went out at preview size, and how many were left out.
  */
 export async function publishToCloud(api, {
   kind, title, client, photographer, source, webEdge, quality, exportSettings, folder,
@@ -260,20 +282,20 @@ export async function publishToCloud(api, {
 
   // 1) Build the images. Public renders full-res (slow, hence the status update).
   if (kind === "public" && api.export && exportSettings && onStatus) onStatus("Rendering high-resolution images…");
-  const items = await prepareImages(api, {
+  const prepared = await prepareImages(api, {
     kind, source, webEdge, quality, exportSettings, getBlob,
     onProgress: (n, t, phase) => { if (phase === "render" && onStatus) onStatus(`Rendering ${n}/${t}…`); },
   });
+  const items = prepared.filter((it) => it.web);
+  if (!items.length) throw new Error("None of the photos had an image to publish.");
 
   // 2) Upload the images.
   if (onStatus) onStatus("Uploading…");
   const manifestPhotos = [];
   let done = 0;
   for (const it of items) {
-    if (it.web) {
-      await putImage(cfg, projectId, it.photoId, it.web, false);
-      if (it.thumb) await putImage(cfg, projectId, it.photoId, it.thumb, true);
-    }
+    await putImage(cfg, projectId, it.photoId, it.web, false);
+    if (it.thumb) await putImage(cfg, projectId, it.photoId, it.thumb, true);
     manifestPhotos.push({
       photoId: it.photoId, catalogId: it.photo.id, filename: it.photo.filename,
       width: it.width, height: it.height,
@@ -302,7 +324,22 @@ export async function publishToCloud(api, {
     count: manifestPhotos.length, createdAt: project.createdAt, appliedAt: "", lastInfo: null,
   });
 
-  return project;
+  return {
+    project,
+    fallback: items.filter((it) => it.fellBack).length,
+    skipped: prepared.length - items.length,
+  };
+}
+
+const photoCount = (n) => `${n} photo${n === 1 ? "" : "s"}`;
+
+/** The panel's line on a finished publish, naming any photos that went out at
+ *  preview size or were left out. */
+export function publishedStatus({ project, fallback, skipped }) {
+  let msg = `Published "${project.title}".`;
+  if (fallback) msg += ` ${photoCount(fallback)} published at preview size; the full-resolution render failed.`;
+  if (skipped) msg += ` ${photoCount(skipped)} skipped; ${skipped === 1 ? "it" : "they"} had no image to publish.`;
+  return msg;
 }
 
 async function fetchDecision(cfg, projectId) {
@@ -326,21 +363,27 @@ async function applyDecision(api, projectId, decision) {
 async function sweep(api, onApplied) {
   if (!cloudReady(api)) return;
   const cfg = cloudConfig(api);
-  const galleries = listGalleries(api);
-  let changed = false;
-  for (const g of galleries) {
+  const applied = new Map();
+  for (const g of listGalleries(api)) {
     if (g.kind !== "proofing") continue; // public galleries have no decision loop
     let decision;
     try { decision = await fetchDecision(cfg, g.projectId); } catch { continue; }
     if (!decision || validateDecision(decision).length) continue;
     if (g.appliedAt && g.appliedAt >= decision.submittedAt) continue;
-    const info = await applyDecision(api, g.projectId, decision);
-    g.appliedAt = decision.submittedAt;
-    if (info) g.lastInfo = { client: info.client || "", counts: info.counts, note: info.note || "", at: decision.submittedAt };
-    changed = true;
-    if (info && onApplied) onApplied(info);
+    let info;
+    try { info = await applyDecision(api, g.projectId, decision); } catch (e) {
+      console.warn(`[web-tools] couldn't apply the decision for ${g.projectId}; retrying on the next poll:`, e);
+      continue;
+    }
+    if (!info) continue;
+    applied.set(g.projectId, {
+      appliedAt: decision.submittedAt,
+      lastInfo: { client: info.client || "", counts: info.counts, note: info.note || "", at: decision.submittedAt },
+    });
+    if (onApplied) onApplied(info);
   }
-  if (changed) saveGalleries(api, galleries);
+  // Re-read: a publish or removal may have changed the list during the awaits.
+  if (applied.size) saveGalleries(api, listGalleries(api).map((g) => (applied.has(g.projectId) ? { ...g, ...applied.get(g.projectId) } : g)));
 }
 
 /** Start polling the Worker for client decisions (Cloudflare backend). */

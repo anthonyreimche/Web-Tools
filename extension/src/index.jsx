@@ -15,8 +15,8 @@
 // Built with esbuild (`npm run build`); JSX → h(...). React comes from api.react.
 
 import {
-  publishToCloud, startCloudPoller, checkCloudNow, cloudReady, cloudConfig, cloudShareLink,
-  useConnection, connColor, listGalleries, unpublishGallery,
+  publishToCloud, publishedStatus, publicRenderSettings, startCloudPoller, checkCloudNow, cloudReady, cloudConfig,
+  cloudShareLink, useConnection, connColor, listGalleries, unpublishGallery,
 } from "./cloud.js";
 import { makeSetupWizard } from "./SetupWizard.jsx";
 
@@ -77,17 +77,14 @@ function sourcePhotos() {
   return base.filter((p) => inActiveFolder(p, f));
 }
 
-/** Export settings for a public render: honor the user's export resolution and
- *  quality (Preferences ▸ Export), but always JPEG for the web, and cap an
- *  "Original" (null) long edge to the gallery's own web-size setting so we don't
- *  push full-sensor files. Returns null when the host predates api.export. */
+/** Export settings for a public render (see publicRenderSettings). Returns null
+ *  when the host predates api.export. */
 function buildExportSettings(s) {
   if (!api.export || typeof api.export.getDefaultSettings !== "function") return null;
   let def = null;
   try { def = api.export.getDefaultSettings(); } catch { return null; }
   if (!def) return null;
-  const longEdge = def.longEdge != null ? def.longEdge : s.webEdge;
-  return { ...def, format: "image/jpeg", longEdge };
+  return publicRenderSettings(def, s.webEdge);
 }
 
 function ensureCloudPoller() {
@@ -120,7 +117,7 @@ function makeStore() {
         const s = settings();
         const exportSettings = kind === "public" ? buildExportSettings(s) : null;
         const folder = folderLabel(activeFolder());
-        const project = await publishToCloud(api, {
+        const published = await publishToCloud(api, {
           kind, title: meta.title, client: meta.client, photographer: s.photographer,
           source: photos, webEdge: s.webEdge, quality: s.quality, exportSettings, folder,
           getBlob: previewBlob,
@@ -128,7 +125,7 @@ function makeStore() {
           onStatus: (msg) => set({ status: msg }),
         });
         ensureCloudPoller();
-        set({ status: `Published "${project.title}".` });
+        set({ status: publishedStatus(published) });
       } catch (e) {
         set({ status: "Publish failed: " + (e && e.message ? e.message : String(e)) });
       } finally {

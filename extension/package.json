@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "esbuild src/index.jsx --bundle --format=esm --jsx-factory=h --jsx-fragment=React.Fragment --external:react --external:react-dom --outfile=dist/index.js"
+    "build": "esbuild src/index.jsx --bundle --format=esm --jsx-factory=h --jsx-fragment=React.Fragment --external:react --external:react-dom --outfile=dist/index.js",
+    "test": "node --test \"test/*.test.js\""
   },
   "devDependencies": {
     "esbuild": "^0.21.5"
