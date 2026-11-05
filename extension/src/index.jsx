@@ -2,7 +2,7 @@
 //
 // Publishes proofing or public galleries from the Library straight to your
 // Cloudflare Worker, and polls the Worker for the client's picks/rejects,
-// applying them to the catalog. The app's CSP allows the Worker origin, so the
+// applying them to the catalogue. The app's CSP allows the Worker origin, so the
 // extension talks to it directly — no local helper, folder, or per-gallery setup.
 //
 // Galleries are folder-scoped and several can be live at once: publish one
@@ -184,7 +184,7 @@ function WebToolsPanel() {
   const Badge = api.ui.Badge || (({ children }) => h("span", { style: { fontSize: "9px", color: "var(--color-text-secondary)" } }, children));
   const { useState, useEffect } = React;
   const selectedIds = cat()((s) => s.selectedIds);
-  cat()((s) => s.photos); // re-render when the catalog changes
+  cat()((s) => s.photos); // re-render when the catalogue changes
   const curFolder = uiStore()((s) => s.activeFolder); // re-render when the folder changes
 
   const busy = store((s) => s.busy);

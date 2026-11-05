@@ -27,7 +27,7 @@ URL** and **Write key**. The status dot turns green and you're ready.
    per gallery, whenever they finish.
 
 **Public** galleries are rendered at your Export resolution/quality (Preferences ▸
-Export); **proofing** galleries use the fast catalog preview.
+Export); **proofing** galleries use the fast catalogue preview.
 
 ## Settings (Preferences → Web Tools)
 

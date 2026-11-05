@@ -109,7 +109,7 @@ and which photos a gallery includes. Done.
 **Image quality.** **Public** (portfolio) galleries are rendered through the full
 develop pipeline at your **Export** resolution and quality (Preferences ▸ Export),
 so they're full-resolution — not the low-res grid preview. **Proofing** galleries
-use the fast catalog preview, which is all a pick/reject pass needs.
+use the fast catalogue preview, which is all a pick/reject pass needs.
 
 ## Optional: email when a client decides
 
@@ -134,7 +134,7 @@ images from your Worker. Flickr is implemented; SmugMug/social are scaffolds.
 
 Galleries are unlisted; proofing galleries also require a per-project token
 (carried in the share link's `?t=`). The public gallery data never contains your
-catalog ids or the token. Pages are `noindex`.
+catalogue ids or the token. Pages are `noindex`.
 
 ## Components
 

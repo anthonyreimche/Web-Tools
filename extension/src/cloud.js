@@ -218,9 +218,9 @@ export function publicRenderSettings(defaults, webEdge) {
  *
  * PUBLIC galleries render each photo through the core export pipeline
  * (api.export.renderPhotos) at the user's export resolution/quality, so the
- * portfolio is full-resolution — not the low-res catalog preview. PROOFING
+ * portfolio is full-resolution — not the low-res catalogue preview. PROOFING
  * galleries (and any host too old to expose api.export, or photos that fail to
- * render) use the fast catalog preview, which is all a pick/reject pass needs.
+ * render) use the fast catalogue preview, which is all a pick/reject pass needs.
  */
 async function prepareImages(api, { kind, source, webEdge, quality, exportSettings, getBlob, onProgress }) {
   const items = source.map((p) => ({ photo: p, photoId: newPhotoId(), web: null, thumb: null, width: 0, height: 0, fellBack: false }));
@@ -248,7 +248,7 @@ async function prepareImages(api, { kind, source, webEdge, quality, exportSettin
     if (r && r.blob) {
       webBlob = r.blob; width = r.width; height = r.height;
     } else {
-      // Preview path: downscale the catalog preview to the configured web size.
+      // Preview path: downscale the catalogue preview to the configured web size.
       const src = await getBlob(p);
       if (src) { const web = await encodeJpeg(src, webEdge, quality); webBlob = web.blob; width = web.w; height = web.h; }
       it.fellBack = wantsRender && !!webBlob;

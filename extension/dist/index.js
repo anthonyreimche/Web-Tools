@@ -249,15 +249,27 @@ function migrateLegacy(api3) {
   }
   return out;
 }
+function publicRenderSettings(defaults, webEdge) {
+  return {
+    ...defaults,
+    format: "image/jpeg",
+    longEdge: defaults.longEdge != null ? defaults.longEdge : webEdge,
+    colorSpace: "srgb",
+    includeMetadata: false,
+    includeLocation: false
+  };
+}
 async function prepareImages(api3, { kind, source, webEdge, quality, exportSettings, getBlob, onProgress }) {
-  const items = source.map((p) => ({ photo: p, photoId: newPhotoId(), web: null, thumb: null, width: 0, height: 0 }));
+  const items = source.map((p) => ({ photo: p, photoId: newPhotoId(), web: null, thumb: null, width: 0, height: 0, fellBack: false }));
   const total = source.length;
+  const wantsRender = kind === "public" && !!api3.export && !!exportSettings;
   let renderedById = null;
-  if (kind === "public" && api3.export && exportSettings) {
+  if (wantsRender) {
     try {
       const rendered = await api3.export.renderPhotos(source, exportSettings, (p) => onProgress && onProgress(p.done, total, "render"));
       renderedById = new Map((rendered || []).map((r) => [r.photo.id, r]));
-    } catch {
+    } catch (e) {
+      console.warn("[web-tools] full-resolution render failed; publishing previews:", e);
       renderedById = null;
     }
   }
@@ -278,6 +290,7 @@ async function prepareImages(api3, { kind, source, webEdge, quality, exportSetti
         width = web.w;
         height = web.h;
       }
+      it.fellBack = wantsRender && !!webBlob;
     }
     if (webBlob) {
       it.web = webBlob;
@@ -310,7 +323,7 @@ async function publishToCloud(api3, {
   const projectId = newProjectId(kind);
   const token = kind === "proofing" ? newProjectToken() : "";
   if (kind === "public" && api3.export && exportSettings && onStatus) onStatus("Rendering high-resolution images\u2026");
-  const items = await prepareImages(api3, {
+  const prepared = await prepareImages(api3, {
     kind,
     source,
     webEdge,
@@ -321,14 +334,14 @@ async function publishToCloud(api3, {
       if (phase === "render" && onStatus) onStatus(`Rendering ${n}/${t}\u2026`);
     }
   });
+  const items = prepared.filter((it) => it.web);
+  if (!items.length) throw new Error("None of the photos had an image to publish.");
   if (onStatus) onStatus("Uploading\u2026");
   const manifestPhotos = [];
   let done = 0;
   for (const it of items) {
-    if (it.web) {
-      await putImage(cfg, projectId, it.photoId, it.web, false);
-      if (it.thumb) await putImage(cfg, projectId, it.photoId, it.thumb, true);
-    }
+    await putImage(cfg, projectId, it.photoId, it.web, false);
+    if (it.thumb) await putImage(cfg, projectId, it.photoId, it.thumb, true);
     manifestPhotos.push({
       photoId: it.photoId,
       catalogId: it.photo.id,
@@ -367,7 +380,18 @@ async function publishToCloud(api3, {
     appliedAt: "",
     lastInfo: null
   });
-  return project;
+  return {
+    project,
+    fallback: items.filter((it) => it.fellBack).length,
+    skipped: prepared.length - items.length
+  };
+}
+var photoCount = (n) => `${n} photo${n === 1 ? "" : "s"}`;
+function publishedStatus({ project, fallback, skipped }) {
+  let msg = `Published "${project.title}".`;
+  if (fallback) msg += ` ${photoCount(fallback)} published at preview size; the full-resolution render failed.`;
+  if (skipped) msg += ` ${photoCount(skipped)} skipped; ${skipped === 1 ? "it" : "they"} had no image to publish.`;
+  return msg;
 }
 async function fetchDecision(cfg, projectId) {
   const res = await fetch(`${cfg.workerUrl}/decision/${projectId}`, { headers: { Authorization: `Bearer ${cfg.writeKey}` } });
@@ -388,9 +412,8 @@ async function applyDecision(api3, projectId, decision) {
 async function sweep(api3, onApplied) {
   if (!cloudReady(api3)) return;
   const cfg = cloudConfig(api3);
-  const galleries = listGalleries(api3);
-  let changed = false;
-  for (const g of galleries) {
+  const applied = /* @__PURE__ */ new Map();
+  for (const g of listGalleries(api3)) {
     if (g.kind !== "proofing") continue;
     let decision;
     try {
@@ -400,13 +423,21 @@ async function sweep(api3, onApplied) {
     }
     if (!decision || validateDecision(decision).length) continue;
     if (g.appliedAt && g.appliedAt >= decision.submittedAt) continue;
-    const info = await applyDecision(api3, g.projectId, decision);
-    g.appliedAt = decision.submittedAt;
-    if (info) g.lastInfo = { client: info.client || "", counts: info.counts, note: info.note || "", at: decision.submittedAt };
-    changed = true;
-    if (info && onApplied) onApplied(info);
+    let info;
+    try {
+      info = await applyDecision(api3, g.projectId, decision);
+    } catch (e) {
+      console.warn(`[web-tools] couldn't apply the decision for ${g.projectId}; retrying on the next poll:`, e);
+      continue;
+    }
+    if (!info) continue;
+    applied.set(g.projectId, {
+      appliedAt: decision.submittedAt,
+      lastInfo: { client: info.client || "", counts: info.counts, note: info.note || "", at: decision.submittedAt }
+    });
+    if (onApplied) onApplied(info);
   }
-  if (changed) saveGalleries(api3, galleries);
+  if (applied.size) saveGalleries(api3, listGalleries(api3).map((g) => applied.has(g.projectId) ? { ...g, ...applied.get(g.projectId) } : g));
 }
 function startCloudPoller(api3, onApplied) {
   const tick = () => sweep(api3, onApplied).catch(() => {
@@ -609,8 +640,7 @@ function buildExportSettings(s) {
     return null;
   }
   if (!def) return null;
-  const longEdge = def.longEdge != null ? def.longEdge : s.webEdge;
-  return { ...def, format: "image/jpeg", longEdge };
+  return publicRenderSettings(def, s.webEdge);
 }
 function ensureCloudPoller() {
   if (stopCloud) return;
@@ -643,7 +673,7 @@ function makeStore() {
         const s = settings();
         const exportSettings = kind === "public" ? buildExportSettings(s) : null;
         const folder = folderLabel(activeFolder());
-        const project = await publishToCloud(api2, {
+        const published = await publishToCloud(api2, {
           kind,
           title: meta.title,
           client: meta.client,
@@ -658,7 +688,7 @@ function makeStore() {
           onStatus: (msg) => set({ status: msg })
         });
         ensureCloudPoller();
-        set({ status: `Published "${project.title}".` });
+        set({ status: publishedStatus(published) });
       } catch (e) {
         set({ status: "Publish failed: " + (e && e.message ? e.message : String(e)) });
       } finally {

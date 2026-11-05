@@ -131,7 +131,7 @@ test("a decision that fails to apply is tried again on the next poll", async () 
   let fail = true;
   const applied = [];
   const api = fakeHost({
-    applyFlag: async (ids, flag) => { if (fail) throw new Error("catalog is busy"); applied.push([ids, flag]); },
+    applyFlag: async (ids, flag) => { if (fail) throw new Error("catalogue is busy"); applied.push([ids, flag]); },
   });
   api.settings.set("galleries", [proofing(api, "prf-1")]);
 

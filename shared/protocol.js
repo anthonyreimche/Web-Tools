@@ -12,7 +12,7 @@
 export const PROJECT_SCHEMA = "swt.project/1";
 export const DECISION_SCHEMA = "swt.decision/1";
 
-/** Tri-state pick flag — mirrors Safelight's catalog FlagStatus exactly. */
+/** Tri-state pick flag — mirrors Safelight's catalogue FlagStatus exactly. */
 export const FLAGS = /** @type {const} */ (["pick", "reject", "none"]);
 
 /** Project kinds. "proofing" has a client + decision loop; "public" is a
@@ -39,8 +39,8 @@ export function newProjectId(kind = "proofing") {
   return `${prefix}-${stamp}-${rand(4)}`;
 }
 
-/** A publish-local photo id — never the catalog id, so the catalog id never
- *  leaks to the public web and one catalog photo can appear in many projects. */
+/** A publish-local photo id — never the catalogue id, so the catalogue id never
+ *  leaks to the public web and one catalogue photo can appear in many projects. */
 export function newPhotoId() {
   return `p-${rand(10)}`;
 }
@@ -93,11 +93,11 @@ export function validateDecision(doc) {
 // ── Apply-back helper ────────────────────────────────────────────────────────
 
 /**
- * Map a decision back onto catalog ids and bucket by final flag state.
+ * Map a decision back onto catalogue ids and bucket by final flag state.
  * @param {object} project  a validated swt.project/1 doc
  * @param {object} decision a validated swt.decision/1 doc
  * @returns {{pick:string[], reject:string[], none:string[], unknown:string[]}}
- *   catalog ids per bucket; `unknown` holds decision photoIds with no match.
+ *   catalogue ids per bucket; `unknown` holds decision photoIds with no match.
  */
 export function bucketDecision(project, decision) {
   const byPhotoId = new Map(project.photos.map((p) => [p.photoId, p.catalogId]));
