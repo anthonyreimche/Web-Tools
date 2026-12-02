@@ -1,7 +1,7 @@
 // Safelight Web Tools — Cloudflare Worker (all-in-one gallery backend).
 //
 // The Safelight extension talks to this Worker DIRECTLY (the app's CSP allows
-// the Worker origin), so there is no local helper, folder, or wrangler step.
+// https://*.workers.dev), so there is no local helper, folder, or wrangler step.
 // Deploy once with `npm run deploy-worker`; everything else happens in the app.
 //
 // Storage:  KV binding DECISIONS holds everything — manifests (pj:), tokens
@@ -17,9 +17,9 @@
 //   GET  /pj/:id           sanitized public manifest (no token/catalogId)
 //   GET  /img/:id/:photo   stream an image  (?v=thumb)
 //   POST /submit           client decision  (per-project token)
-//   GET  /decision/:id     (write key) latest decision  ← extension polls this
+//   GET  /decision/:id     (write key) latest decision, 204 while none  ← extension polls this
 //   DELETE /g/:id          (write key) unpublish
-//   GET  /health
+//   GET  /health           {ok}; with a write key sent, {ok, auth}
 
 import { validateDecision } from "../../shared/protocol.js";
 
@@ -68,7 +68,11 @@ export default {
     const url = new URL(req.url);
     const p = url.pathname.split("/").filter(Boolean);
 
-    if (p[0] === "health") return json({ ok: true });
+    // GET /health — {ok:true}; with a write key sent, also whether it is
+    // accepted (auth), so the extension checks the key without a 404 probe.
+    if (p[0] === "health") {
+      return json(req.headers.has("Authorization") ? { ok: true, auth: !!writeOk(req, env) } : { ok: true });
+    }
 
     // PUT /project/:id — store project, token, meta (extension, write key).
     if (req.method === "PUT" && p[0] === "project" && p[1]) {
@@ -138,7 +142,9 @@ export default {
     if (req.method === "GET" && p[0] === "decision" && p[1]) {
       if (!writeOk(req, env)) return json({ error: "unauthorized" }, 401);
       const raw = await env.DECISIONS.get(`decision:${p[1]}`);
-      if (!raw) return json({ error: "no decision yet" }, 404);
+      // 204, not 404: the extension polls every waiting gallery, and a 404
+      // leaves an error line in the app's console on every poll.
+      if (!raw) return new Response(null, { status: 204, headers: CORS });
       return new Response(raw, { headers: { "Content-Type": "application/json", ...CORS } });
     }
 

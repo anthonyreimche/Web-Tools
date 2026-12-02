@@ -87,101 +87,332 @@ async function encodeJpeg(srcBlob, longEdge, quality) {
   return { blob, w, h: h3 };
 }
 
+// src/write-key.js
+var SECRET = "cloudWriteKey";
+var LEGACY_SETTING = "cloudWriteKey";
+var STAMP = "cloudWriteKeyChangedAt";
+var key = "";
+var ownStamp = null;
+var saving = Promise.resolve();
+var listeners = /* @__PURE__ */ new Set();
+function currentWriteKey() {
+  return key;
+}
+function onWriteKeyChange(fn) {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+function setKey(value) {
+  if (value === key) return;
+  key = value;
+  for (const fn of [...listeners]) fn(key);
+}
+async function hasKeychain(api3) {
+  try {
+    return !!api3.secrets && await api3.secrets.available();
+  } catch {
+    return false;
+  }
+}
+var legacyKey = (api3) => String(api3.settings.get(LEGACY_SETTING, "") || "");
+async function loadWriteKey(api3) {
+  const legacy = legacyKey(api3);
+  if (!await hasKeychain(api3)) {
+    setKey(legacy);
+    return;
+  }
+  if (legacy) {
+    try {
+      await api3.secrets.set(SECRET, legacy);
+      api3.settings.set(LEGACY_SETTING, "");
+    } catch {
+      setKey(legacy);
+      return;
+    }
+  }
+  setKey(await api3.secrets.get(SECRET).catch(() => null) || "");
+}
+function saveWriteKey(api3, value) {
+  const v = String(value || "").trim();
+  setKey(v);
+  saving = saving.then(async () => {
+    if (await hasKeychain(api3)) {
+      try {
+        if (v) await api3.secrets.set(SECRET, v);
+        else await api3.secrets.delete(SECRET);
+        ownStamp = Date.now();
+        api3.settings.set(STAMP, ownStamp);
+      } catch {
+      }
+    }
+    if (legacyKey(api3)) api3.settings.set(LEGACY_SETTING, "");
+  });
+  return saving;
+}
+function watchWriteKey(api3) {
+  const off = api3.settings.onChange((k, v) => {
+    if (k === STAMP && v !== ownStamp) loadWriteKey(api3).catch(() => {
+    });
+  });
+  return typeof off === "function" ? off : () => {
+  };
+}
+function forgetWriteKey() {
+  key = "";
+  ownStamp = null;
+  listeners.clear();
+}
+
 // src/cloud.js
 function cloudConfig(api3) {
   let workerUrl = (api3.settings.get("cloudWorkerUrl", "") || "").trim().replace(/\/+$/, "");
   if (workerUrl && !/^https?:\/\//i.test(workerUrl)) workerUrl = "https://" + workerUrl;
   return {
     workerUrl,
-    writeKey: api3.settings.get("cloudWriteKey", "")
+    writeKey: currentWriteKey()
   };
 }
 function cloudReady(api3) {
   const c = cloudConfig(api3);
   return !!(c.workerUrl && c.writeKey);
 }
+var VIOLATION_WAIT_MS = 50;
+function originOf(url) {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return "";
+  }
+}
+async function probe(url, init) {
+  const doc = globalThis.document;
+  const origin = originOf(url);
+  let blocked = false;
+  const onViolation = (e) => {
+    const directive = e.effectiveDirective || e.violatedDirective || "";
+    if (directive.startsWith("connect-src") && originOf(e.blockedURI) === origin) blocked = true;
+  };
+  if (doc) doc.addEventListener("securitypolicyviolation", onViolation);
+  try {
+    return { response: await fetch(url, init), blocked: false };
+  } catch {
+    if (doc) await new Promise((r) => setTimeout(r, VIOLATION_WAIT_MS));
+    return { response: null, blocked };
+  } finally {
+    if (doc) doc.removeEventListener("securitypolicyviolation", onViolation);
+  }
+}
+function unreachable(blocked) {
+  return {
+    state: "unreachable",
+    ok: false,
+    blocked,
+    message: blocked ? "Can't reach it; only workers.dev URLs are allowed by default" : "Can't reach the Worker URL"
+  };
+}
+function missingSetting(c) {
+  return !c.workerUrl && !c.writeKey ? "Worker URL + key" : !c.workerUrl ? "Worker URL" : "write key";
+}
+function unconfigured(c) {
+  return { state: "unconfigured", ok: false, message: `Needs your ${missingSetting(c)}` };
+}
 async function checkConnection(api3, { signal } = {}) {
   const c = cloudConfig(api3);
-  if (!c.workerUrl || !c.writeKey) {
-    return { state: "unconfigured", ok: false, message: "Needs your Worker URL + key" };
-  }
-  let health;
-  try {
-    const r = await fetch(`${c.workerUrl}/health`, { signal });
-    if (!r.ok) return { state: "unreachable", ok: false, message: `Worker returned ${r.status}` };
-    health = await r.json().catch(() => null);
-  } catch {
-    return { state: "unreachable", ok: false, message: "Can't reach the Worker URL" };
-  }
+  if (!c.workerUrl || !c.writeKey) return unconfigured(c);
+  const headers = { Authorization: `Bearer ${c.writeKey}` };
+  const h3 = await probe(`${c.workerUrl}/health`, { headers, signal });
+  if (!h3.response) return unreachable(h3.blocked);
+  if (!h3.response.ok) return { state: "unreachable", ok: false, message: `Worker returned ${h3.response.status}` };
+  const health = await h3.response.json().catch(() => null);
   if (!health || health.ok !== true) {
     return { state: "bad-worker", ok: false, message: "That URL isn't a Web Tools Worker" };
   }
-  try {
-    const r = await fetch(`${c.workerUrl}/decision/__conncheck__`, {
-      headers: { Authorization: `Bearer ${c.writeKey}` },
-      signal
-    });
-    if (r.status === 401) return { state: "bad-key", ok: false, message: "Write key rejected" };
-  } catch {
-    return { state: "unreachable", ok: false, message: "Can't reach the Worker URL" };
+  if (health.auth === false) return { state: "bad-key", ok: false, message: "Write key rejected" };
+  if (health.auth !== true) {
+    const d = await probe(`${c.workerUrl}/decision/__conncheck__`, { headers, signal });
+    if (!d.response) return unreachable(d.blocked);
+    if (d.response.status === 401) return { state: "bad-key", ok: false, message: "Write key rejected" };
   }
   return { state: "ok", ok: true, message: "Connected to your Worker" };
 }
-function connColor(state) {
+function configId(api3) {
+  const c = cloudConfig(api3);
+  return `${c.workerUrl}
+${c.writeKey}`;
+}
+var sharedCheck = null;
+function sharedConnectionCheck(api3) {
+  const id = configId(api3);
+  if (sharedCheck && sharedCheck.id === id) return sharedCheck.promise;
+  const promise = checkConnection(api3).finally(() => {
+    if (sharedCheck && sharedCheck.promise === promise) sharedCheck = null;
+  });
+  sharedCheck = { id, promise };
+  return promise;
+}
+var dangerColour = (tokens) => tokens.danger || tokens.labelRed;
+var warningColour = (tokens) => tokens.warning || tokens.labelYellow;
+function connColor(state, tokens) {
   switch (state) {
     case "ok":
-      return "#3fb950";
+      return tokens.labelGreen;
     case "checking":
-      return "var(--color-warning, #d29922)";
+      return warningColour(tokens);
     case "unconfigured":
-      return "var(--color-text-secondary)";
+      return tokens.textSecondary;
     default:
-      return "#f0506e";
+      return dangerColour(tokens);
   }
+}
+var CHECKING = { state: "checking", ok: false, message: "Checking\u2026" };
+var CONFIG_DEBOUNCE_MS = 400;
+var RETRY_UNREACHABLE_MS = 5e3;
+var RECHECK_OK_MS = 25e3;
+function createMonitor(api3) {
+  let epoch = 0;
+  let id = configId(api3);
+  let status = { ...CHECKING, epoch };
+  let settled = null;
+  let pending = null;
+  let runId = 0;
+  let timer = null;
+  const subscribers = /* @__PURE__ */ new Set();
+  const emit = (s) => {
+    status = s;
+    for (const fn of [...subscribers]) fn(s);
+  };
+  const run = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    const myRun = ++runId;
+    const runConfig = configId(api3);
+    const promise = sharedConnectionCheck(api3).then((s) => {
+      if (myRun !== runId) return { ...s, epoch, id: runConfig, at: Date.now() };
+      if (s.ok && settled && !settled.ok && settled.id === runConfig) epoch++;
+      settled = { ...s, epoch, id: runConfig, at: Date.now() };
+      pending = null;
+      emit(settled);
+      return settled;
+    });
+    pending = promise;
+    return promise;
+  };
+  const configChanged = () => {
+    const next = configId(api3);
+    if (next === id) return;
+    id = next;
+    epoch++;
+    ++runId;
+    pending = null;
+    emit({ ...CHECKING, epoch });
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(run, CONFIG_DEBOUNCE_MS);
+  };
+  const offSettings = api3.settings.onChange ? api3.settings.onChange(configChanged) : null;
+  const offKey = onWriteKeyChange(configChanged);
+  const current = () => {
+    if (pending) return pending;
+    if (settled && settled.id === configId(api3) && !timer) return Promise.resolve(settled);
+    return run();
+  };
+  return {
+    api: api3,
+    get status() {
+      return status;
+    },
+    get epoch() {
+      return epoch;
+    },
+    current,
+    recheck(asked) {
+      if (asked) epoch++;
+      return run();
+    },
+    subscribe(fn) {
+      subscribers.add(fn);
+      current().catch(() => {
+      });
+      return () => subscribers.delete(fn);
+    },
+    stop() {
+      ++runId;
+      if (timer) clearTimeout(timer);
+      if (typeof offSettings === "function") offSettings();
+      offKey();
+      subscribers.clear();
+    }
+  };
+}
+var monitor = null;
+function connectionMonitor(api3) {
+  if (monitor && monitor.api === api3) return monitor;
+  if (monitor) monitor.stop();
+  monitor = createMonitor(api3);
+  return monitor;
+}
+function stopConnectionMonitor() {
+  if (monitor) {
+    monitor.stop();
+    monitor = null;
+  }
+}
+function recheckConnection(api3, { asked = false } = {}) {
+  return connectionMonitor(api3).recheck(asked);
+}
+function connectionEpoch(api3) {
+  return connectionMonitor(api3).epoch;
+}
+async function pollConnection(api3, now = Date.now()) {
+  const m = connectionMonitor(api3);
+  const s = await m.current();
+  if (s.state === "ok" && now - s.at >= RECHECK_OK_MS) return m.recheck(false);
+  if (s.state === "unreachable" && !s.blocked && now - s.at >= RETRY_UNREACHABLE_MS) return m.recheck(false);
+  return s;
 }
 function useConnection(React3, api3) {
   const { useState, useEffect } = React3;
-  const [status, setStatus] = useState({ state: "checking", ok: false, message: "Checking\u2026" });
-  useEffect(() => {
-    let active = true, runId = 0, controller = null, timer = null;
-    const run = () => {
-      const myId = ++runId;
-      if (controller) controller.abort();
-      controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-      checkConnection(api3, { signal: controller ? controller.signal : void 0 }).then((s) => {
-        if (active && myId === runId) setStatus(s);
-      }).catch(() => {
-      });
-    };
-    run();
-    const off = api3.settings.onChange(() => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(run, 400);
-    });
-    return () => {
-      active = false;
-      if (timer) clearTimeout(timer);
-      if (controller) controller.abort();
-      if (typeof off === "function") off();
-    };
-  }, []);
+  const m = connectionMonitor(api3);
+  const [status, setStatus] = useState(() => m.status);
+  useEffect(() => m.subscribe(setStatus), []);
   return status;
 }
 function cloudShareLink(cfg, projectId, token) {
   if (!cfg.workerUrl) return "";
   return `${cfg.workerUrl}/g/${projectId}${token ? `?t=${token}` : ""}`;
 }
+function displayLink(url) {
+  return url.replace(/^https?:\/\//i, "").replace(/\?.*$/, "");
+}
+var WorkerUnreachableError = class extends Error {
+  constructor() {
+    super("couldn't reach the Worker");
+    this.name = "WorkerUnreachableError";
+  }
+};
+async function send(url, init) {
+  try {
+    return await fetch(url, init);
+  } catch (e) {
+    if (e && e.name === "AbortError") throw e;
+    throw new WorkerUnreachableError();
+  }
+}
 async function putImage(cfg, projectId, photoId, blob, thumb) {
   const url = `${cfg.workerUrl}/img/${projectId}/${photoId}${thumb ? "?v=thumb" : ""}`;
-  const res = await fetch(url, { method: "PUT", headers: { Authorization: `Bearer ${cfg.writeKey}`, "Content-Type": "image/jpeg" }, body: blob });
+  const res = await send(url, { method: "PUT", headers: { Authorization: `Bearer ${cfg.writeKey}`, "Content-Type": "image/jpeg" }, body: blob });
   if (!res.ok) throw new Error(`image upload failed (${res.status})`);
 }
 var GKEY = "galleries";
+var LEGACY_FOLDER = "All Photos";
 function listGalleries(api3) {
   const v = api3.settings.get(GKEY, null);
   if (Array.isArray(v)) return v;
   const migrated = migrateLegacy(api3);
   api3.settings.set(GKEY, migrated);
+  api3.settings.set("lastPublished", void 0);
+  api3.settings.set("cloudProjects", void 0);
   return migrated;
 }
 function saveGalleries(api3, galleries) {
@@ -194,19 +425,23 @@ function addGallery(api3, rec) {
 }
 function removeGallery(api3, projectId) {
   saveGalleries(api3, listGalleries(api3).filter((g) => g.projectId !== projectId));
-  api3.settings.set(`project:${projectId}`, null);
+  api3.settings.set(`project:${projectId}`, void 0);
+}
+function canApplyDecisions(api3, g) {
+  return !!api3.settings.get(`project:${g.projectId}`, null);
+}
+async function takeDown(cfg, projectId) {
+  const res = await send(`${cfg.workerUrl}/g/${projectId}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${cfg.writeKey}` }
+  });
+  if (res.status === 401) throw new Error("the Worker rejected the write key");
+  if (!res.ok) throw new Error(`the Worker returned ${res.status}`);
 }
 async function unpublishGallery(api3, projectId) {
   const cfg = cloudConfig(api3);
-  if (cfg.workerUrl && cfg.writeKey) {
-    try {
-      await fetch(`${cfg.workerUrl}/g/${projectId}`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${cfg.writeKey}` }
-      });
-    } catch {
-    }
-  }
+  if (!cfg.workerUrl || !cfg.writeKey) throw new Error(`add your ${missingSetting(cfg)} in Preferences \u25B8 Web Tools`);
+  await takeDown(cfg, projectId);
   removeGallery(api3, projectId);
 }
 function migrateLegacy(api3) {
@@ -222,13 +457,14 @@ function migrateLegacy(api3) {
   const projects = api3.settings.get("cloudProjects", {}) || {};
   for (const id of Object.keys(projects)) {
     const cache = api3.settings.get(`project:${id}`, null);
+    const isLast = !!last && last.projectId === id;
     push({
       projectId: id,
-      kind: cache && cache.kind || (id.startsWith("pub") ? "public" : "proofing"),
-      title: cache && cache.title || "Gallery",
-      token: last && last.projectId === id ? last.token || "" : "",
-      folder: "",
-      count: cache && Array.isArray(cache.photos) ? cache.photos.length : 0,
+      kind: cache && cache.kind || isLast && last.kind || (id.startsWith("pub") ? "public" : "proofing"),
+      title: cache && cache.title || isLast && last.title || "Gallery",
+      token: isLast ? last.token || "" : "",
+      folder: LEGACY_FOLDER,
+      count: cachedCount(cache),
       createdAt: "",
       appliedAt: projects[id] && projects[id].appliedAt || "",
       lastInfo: null
@@ -240,14 +476,17 @@ function migrateLegacy(api3) {
       kind: last.kind || "proofing",
       title: last.title || "Gallery",
       token: last.token || "",
-      folder: "",
-      count: 0,
+      folder: LEGACY_FOLDER,
+      count: cachedCount(api3.settings.get(`project:${last.projectId}`, null)),
       createdAt: "",
       appliedAt: "",
       lastInfo: null
     });
   }
   return out;
+}
+function cachedCount(cache) {
+  return cache && Array.isArray(cache.photos) ? cache.photos.length : null;
 }
 function publicRenderSettings(defaults, webEdge) {
   return {
@@ -259,21 +498,52 @@ function publicRenderSettings(defaults, webEdge) {
     includeLocation: false
   };
 }
-async function prepareImages(api3, { kind, source, webEdge, quality, exportSettings, getBlob, onProgress }) {
+function proofingRenderSettings(defaults, webEdge, quality) {
+  return {
+    ...defaults,
+    format: "image/jpeg",
+    quality,
+    longEdge: webEdge,
+    colorSpace: "srgb",
+    includeMetadata: false,
+    includeLocation: false
+  };
+}
+function abortError() {
+  return Object.assign(new Error("Publish cancelled."), { name: "AbortError" });
+}
+var PAINT_WAIT_MS = 100;
+function afterPaint() {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, PAINT_WAIT_MS);
+    const done = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => setTimeout(done, 0));
+  });
+}
+async function prepareImages(api3, { source, webEdge, quality, exportSettings, getBlob, onProgress, signal }) {
   const items = source.map((p) => ({ photo: p, photoId: newPhotoId(), web: null, thumb: null, width: 0, height: 0, fellBack: false }));
   const total = source.length;
-  const wantsRender = kind === "public" && !!api3.export && !!exportSettings;
+  const wantsRender = !!api3.export && !!exportSettings;
   let renderedById = null;
   if (wantsRender) {
+    if (onProgress) onProgress({ phase: "render", done: 0, total });
+    await afterPaint();
+    if (signal && signal.aborted) throw abortError();
     try {
-      const rendered = await api3.export.renderPhotos(source, exportSettings, (p) => onProgress && onProgress(p.done, total, "render"));
+      const rendered = await api3.export.renderPhotos(source, exportSettings, (p) => {
+        if (onProgress) onProgress({ phase: "render", done: p.done, total });
+      }, { signal });
       renderedById = new Map((rendered || []).map((r) => [r.photo.id, r]));
     } catch (e) {
+      if (signal && signal.aborted) throw abortError();
       console.warn("[web-tools] full-resolution render failed; publishing previews:", e);
       renderedById = null;
     }
+    if (signal && signal.aborted) throw abortError();
   }
-  let done = 0;
   for (const it of items) {
     const p = it.photo;
     let webBlob = null, width = 0, height = 0;
@@ -299,8 +569,7 @@ async function prepareImages(api3, { kind, source, webEdge, quality, exportSetti
       const t = await encodeJpeg(webBlob, 512, quality);
       it.thumb = t.blob;
     }
-    done++;
-    onProgress && onProgress(done, total, "prep");
+    if (signal && signal.aborted) throw abortError();
   }
   return items;
 }
@@ -316,42 +585,40 @@ async function publishToCloud(api3, {
   folder,
   getBlob,
   onProgress,
-  onStatus
+  signal
 }) {
   const cfg = cloudConfig(api3);
-  if (!cfg.workerUrl || !cfg.writeKey) throw new Error("Set your Worker URL and key in Preferences \u2192 Web Tools.");
+  if (!cfg.workerUrl || !cfg.writeKey) throw new Error("Set your Worker URL and key in Preferences \u25B8 Web Tools.");
   const projectId = newProjectId(kind);
   const token = kind === "proofing" ? newProjectToken() : "";
-  if (kind === "public" && api3.export && exportSettings && onStatus) onStatus("Rendering high-resolution images\u2026");
-  const prepared = await prepareImages(api3, {
-    kind,
-    source,
-    webEdge,
-    quality,
-    exportSettings,
-    getBlob,
-    onProgress: (n, t, phase) => {
-      if (phase === "render" && onStatus) onStatus(`Rendering ${n}/${t}\u2026`);
-    }
-  });
+  const prepared = await prepareImages(api3, { source, webEdge, quality, exportSettings, getBlob, onProgress, signal });
   const items = prepared.filter((it) => it.web);
   if (!items.length) throw new Error("None of the photos had an image to publish.");
-  if (onStatus) onStatus("Uploading\u2026");
   const manifestPhotos = [];
   let done = 0;
-  for (const it of items) {
-    await putImage(cfg, projectId, it.photoId, it.web, false);
-    if (it.thumb) await putImage(cfg, projectId, it.photoId, it.thumb, true);
-    manifestPhotos.push({
-      photoId: it.photoId,
-      catalogId: it.photo.id,
-      filename: it.photo.filename,
-      width: it.width,
-      height: it.height,
-      prePick: it.photo.flag === "pick" || it.photo.flag === "reject" ? it.photo.flag : "none"
-    });
-    done++;
-    onProgress && onProgress(done, items.length);
+  if (onProgress) onProgress({ phase: "upload", done, total: items.length });
+  try {
+    for (const it of items) {
+      if (signal && signal.aborted) throw abortError();
+      await putImage(cfg, projectId, it.photoId, it.web, false);
+      if (it.thumb) await putImage(cfg, projectId, it.photoId, it.thumb, true);
+      manifestPhotos.push({
+        photoId: it.photoId,
+        catalogId: it.photo.id,
+        filename: it.photo.filename,
+        width: it.width,
+        height: it.height,
+        prePick: it.photo.flag === "pick" || it.photo.flag === "reject" ? it.photo.flag : "none"
+      });
+      done++;
+      if (onProgress) onProgress({ phase: "upload", done, total: items.length });
+    }
+    if (signal && signal.aborted) throw abortError();
+  } catch (e) {
+    if (e && e.name === "AbortError" && done > 0) {
+      await takeDown(cfg, projectId).catch((err) => console.warn(`[web-tools] couldn't take down the cancelled gallery ${projectId}:`, err));
+    }
+    throw e;
   }
   const project = makeProject({
     projectId,
@@ -362,7 +629,7 @@ async function publishToCloud(api3, {
     token,
     photos: manifestPhotos
   });
-  const res = await fetch(`${cfg.workerUrl}/project/${projectId}`, {
+  const res = await send(`${cfg.workerUrl}/project/${projectId}`, {
     method: "PUT",
     headers: { Authorization: `Bearer ${cfg.writeKey}`, "Content-Type": "application/json" },
     body: JSON.stringify({ project })
@@ -386,7 +653,12 @@ async function publishToCloud(api3, {
     skipped: prepared.length - items.length
   };
 }
-var photoCount = (n) => `${n} photo${n === 1 ? "" : "s"}`;
+var counted = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+var photoCount = (n) => counted(n, "photo", "photos");
+function decisionSummary(c) {
+  const pick = c.pick || 0, reject = c.reject || 0, none = c.none || 0;
+  return `${counted(pick, "pick", "picks")}, ${counted(reject, "reject", "rejects")}, ${none} unset`;
+}
 function publishedStatus({ project, fallback, skipped }) {
   let msg = `Published "${project.title}".`;
   if (fallback) msg += ` ${photoCount(fallback)} published at preview size; the full-resolution render failed.`;
@@ -394,8 +666,8 @@ function publishedStatus({ project, fallback, skipped }) {
   return msg;
 }
 async function fetchDecision(cfg, projectId) {
-  const res = await fetch(`${cfg.workerUrl}/decision/${projectId}`, { headers: { Authorization: `Bearer ${cfg.writeKey}` } });
-  if (res.status === 404) return null;
+  const res = await send(`${cfg.workerUrl}/decision/${projectId}`, { headers: { Authorization: `Bearer ${cfg.writeKey}` } });
+  if (res.status === 204 || res.status === 404) return null;
   if (!res.ok) throw new Error(`decision ${projectId}: ${res.status}`);
   return res.json();
 }
@@ -410,15 +682,20 @@ async function applyDecision(api3, projectId, decision) {
   return { projectId, title: cached.title, client: decision.client && decision.client.name, note: decision.note, counts: { pick: buckets.pick.length, reject: buckets.reject.length, none: buckets.none.length }, unknown: buckets.unknown.length };
 }
 async function sweep(api3, onApplied) {
-  if (!cloudReady(api3)) return;
+  if (!cloudReady(api3)) return null;
   const cfg = cloudConfig(api3);
   const applied = /* @__PURE__ */ new Map();
+  let lost = null;
   for (const g of listGalleries(api3)) {
-    if (g.kind !== "proofing") continue;
+    if (g.kind !== "proofing" || !canApplyDecisions(api3, g)) continue;
     let decision;
     try {
       decision = await fetchDecision(cfg, g.projectId);
-    } catch {
+    } catch (e) {
+      if (e instanceof WorkerUnreachableError) {
+        lost = await connectionMonitor(api3).recheck(false);
+        break;
+      }
       continue;
     }
     if (!decision || validateDecision(decision).length) continue;
@@ -438,9 +715,10 @@ async function sweep(api3, onApplied) {
     if (onApplied) onApplied(info);
   }
   if (applied.size) saveGalleries(api3, listGalleries(api3).map((g) => applied.has(g.projectId) ? { ...g, ...applied.get(g.projectId) } : g));
+  return lost;
 }
 function startCloudPoller(api3, onApplied) {
-  const tick = () => sweep(api3, onApplied).catch(() => {
+  const tick = () => pollConnection(api3).then((s) => s.ok ? sweep(api3, onApplied) : null).catch(() => {
   });
   const t = setInterval(tick, 3e4);
   tick();
@@ -450,118 +728,175 @@ function checkCloudNow(api3, onApplied) {
   return sweep(api3, onApplied);
 }
 
+// src/prefs.js
+var WEB_EDGE = { min: 768, max: 4096, step: 64, fallback: 2048 };
+var QUALITY = { min: 0.5, max: 0.97, step: 0.01, fallback: 0.85 };
+var clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+function normalizeWebEdge(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return WEB_EDGE.fallback;
+  const stepped = WEB_EDGE.min + Math.round((n - WEB_EDGE.min) / WEB_EDGE.step) * WEB_EDGE.step;
+  return clamp(stepped, WEB_EDGE.min, WEB_EDGE.max);
+}
+function normalizeQuality(value) {
+  const n = Number(value);
+  if (value == null || value === "" || !Number.isFinite(n)) return QUALITY.fallback;
+  return clamp(Math.round(n * 100) / 100, QUALITY.min, QUALITY.max);
+}
+var PROOFING_IMAGES = ["preview", "render"];
+function readPrefs(api3) {
+  const g = (k, f) => api3.settings.get(k, f);
+  const proofingImages = g("proofingImages", "preview");
+  return {
+    photographer: g("photographer", ""),
+    webEdge: normalizeWebEdge(g("webEdge", WEB_EDGE.fallback)),
+    quality: normalizeQuality(g("quality", QUALITY.fallback)),
+    source: g("source", "picks"),
+    proofingImages: PROOFING_IMAGES.includes(proofingImages) ? proofingImages : "preview"
+  };
+}
+
 // src/SetupWizard.jsx
 var React;
 var api;
 function h(...a) {
   return React.createElement(...a);
 }
-var sx = {
-  list: { display: "flex", flexDirection: "column", gap: "16px", fontSize: "11px", color: "var(--color-text-primary)" },
-  row: { display: "flex", alignItems: "center", gap: "8px" },
-  dot: (color) => ({ width: "7px", height: "7px", borderRadius: "50%", flex: "0 0 auto", background: color }),
-  code: { fontFamily: "var(--font-mono, monospace)", background: "var(--color-surface-2)", padding: "1px 4px", borderRadius: "3px" },
-  // Mirrors the core TextInput so the masked write-key field stays visually uniform.
-  pw: { width: "100%", boxSizing: "border-box", borderRadius: "4px", background: "var(--color-surface-2)", padding: "5px 8px", fontSize: "11px", color: "var(--color-text-primary)", border: "1px solid var(--color-border)", outline: "none" }
+var TEXT_SM = "text-[11px]";
+var dot = (color) => ({ width: "7px", height: "7px", borderRadius: "50%", flex: "0 0 auto", background: color });
+var blurOnEnter = (e) => {
+  if (e.key === "Enter") e.currentTarget.blur();
 };
-function uiUnavailable() {
-  return h("div", { style: { padding: "10px", fontSize: "11px", color: "var(--color-text-muted)" } }, "Update Safelight to use this panel.");
-}
 function makeSetupWizard(ctx) {
   React = ctx.React;
   api = ctx.api;
-  const g = (k, f) => api.settings.get(k, f);
   return function SetupWizard() {
-    if (!api.ui) return uiUnavailable();
-    const { Field, TextInput, Select, NumberInput } = api.ui;
+    const { Field, TextInput, Select, NumberInput, Stack, Row, tokens } = api.ui;
     const { useState, useEffect } = React;
     const [, force] = useState(0);
     useEffect(() => api.settings.onChange(() => force((t) => t + 1)), []);
     const conn = useConnection(React, api);
-    const [workerUrl, setWorkerUrl] = useState(g("cloudWorkerUrl", ""));
-    const [writeKey, setWriteKey] = useState(g("cloudWriteKey", ""));
-    const [defaults, setDefaults] = useState({ source: g("source", "picks"), photographer: g("photographer", ""), webEdge: g("webEdge", 2048), quality: g("quality", 0.85) });
-    const setDefault = (k, v) => {
-      api.settings.set(k, v);
-      setDefaults((d) => ({ ...d, [k]: v }));
-    };
+    const prefs = readPrefs(api);
+    const [workerUrl, setWorkerUrl] = useState(api.settings.get("cloudWorkerUrl", ""));
+    const [writeKey, setWriteKey] = useState(currentWriteKey());
+    const [webEdge, setWebEdge] = useState(prefs.webEdge);
+    const [quality, setQuality] = useState(prefs.quality);
     const commitWorkerUrl = (raw) => {
       setWorkerUrl(raw);
       api.settings.set("cloudWorkerUrl", raw);
     };
+    const commitWebEdge = () => {
+      const v = normalizeWebEdge(webEdge);
+      setWebEdge(v);
+      api.settings.set("webEdge", v);
+    };
+    const commitQuality = () => {
+      const v = normalizeQuality(quality);
+      setQuality(v);
+      api.settings.set("quality", v);
+    };
     return h(
       "div",
-      { style: sx.list },
-      // Connection
+      { className: TEXT_SM, style: { color: tokens.textPrimary } },
       h(
-        Field,
-        null,
+        Stack,
+        { gap: 16 },
         h(
-          "div",
-          { style: sx.row },
-          h("span", { style: sx.dot(connColor(conn.state)) }),
-          h("span", null, conn.message)
-        )
-      ),
-      h(
-        Field,
-        { label: "Worker URL" },
-        h(TextInput, {
-          placeholder: "https://swt-worker.you.workers.dev",
-          value: workerUrl,
-          onChange: commitWorkerUrl
-        })
-      ),
-      h(
-        Field,
-        {
-          label: "Write key",
-          hint: h(
-            React.Fragment,
-            null,
-            "Deploy the Worker once \u2014 run ",
-            h("span", { style: sx.code }, "npm run deploy-worker"),
-            " in the Web Tools folder (or follow the manual steps in the README), then paste the two values it prints here."
+          Field,
+          null,
+          h(
+            Row,
+            { gap: 8 },
+            h("span", { style: dot(connColor(conn.state, tokens)) }),
+            h("span", null, conn.message)
           )
-        },
-        h("input", {
-          style: sx.pw,
-          type: "password",
-          placeholder: "your WRITE_KEY",
-          value: writeKey,
-          onChange: (e) => {
-            setWriteKey(e.target.value);
-            api.settings.set("cloudWriteKey", e.target.value.trim());
-          }
-        })
-      ),
-      // Gallery defaults
-      h(
-        Field,
-        { label: "Which photos to publish" },
-        h(Select, {
-          value: defaults.source,
-          onChange: (v) => setDefault("source", v),
-          options: [
-            { value: "picks", label: "My picks (flagged)" },
-            { value: "selected", label: "Selected photos" },
-            { value: "all", label: "All (except rejects)" }
-          ]
-        })
-      ),
-      h(
-        Field,
-        { label: "Your name / studio" },
-        h(TextInput, { value: defaults.photographer, placeholder: "Shown on public galleries", onChange: (v) => setDefault("photographer", v) })
-      ),
-      h(
-        Field,
-        { label: "Image size (px) / quality" },
+        ),
         h(
-          "div",
-          { style: sx.row },
-          h(NumberInput, { min: 800, max: 4096, step: 64, value: defaults.webEdge, width: 90, onChange: (n) => setDefault("webEdge", n) }),
-          h(NumberInput, { min: 0.5, max: 0.97, step: 0.01, value: defaults.quality, width: 80, onChange: (n) => setDefault("quality", n) })
+          Field,
+          { label: "Worker URL" },
+          h(TextInput, {
+            placeholder: "https://swt-worker.you.workers.dev",
+            value: workerUrl,
+            onChange: commitWorkerUrl,
+            title: "The URL printed when you deployed the gallery Worker (see the Web Tools README). Safelight reaches workers.dev URLs; a custom domain also needs the SAFELIGHT_GALLERY_ORIGINS environment variable."
+          })
+        ),
+        h(
+          Field,
+          { label: "Write key" },
+          h(TextInput, {
+            type: "password",
+            placeholder: "your WRITE_KEY",
+            value: writeKey,
+            title: "The write key printed when you deployed the Worker. It is kept in your system keychain.",
+            onChange: (v) => {
+              setWriteKey(v);
+              saveWriteKey(api, v);
+            }
+          })
+        ),
+        h(
+          Field,
+          { label: "Which photos to publish" },
+          h(Select, {
+            value: prefs.source,
+            onChange: (v) => api.settings.set("source", v),
+            options: [
+              { value: "picks", label: "My picks (flagged)" },
+              { value: "selected", label: "Selected photos" },
+              { value: "all", label: "All (except rejects)" }
+            ]
+          })
+        ),
+        h(
+          Field,
+          { label: "Your name / studio" },
+          h(TextInput, { value: prefs.photographer, placeholder: "Shown on public galleries", onChange: (v) => api.settings.set("photographer", v) })
+        ),
+        h(
+          Field,
+          { label: "Proofing images" },
+          h(Select, {
+            value: prefs.proofingImages,
+            onChange: (v) => api.settings.set("proofingImages", v),
+            title: "The catalogue preview publishes at once. A render takes each photo through the develop pipeline at the Image size below, which takes longer.",
+            options: [
+              { value: "preview", label: "Catalogue preview (fast)" },
+              { value: "render", label: "Rendered at Image size" }
+            ]
+          })
+        ),
+        h(
+          Field,
+          { label: "Image size (px)" },
+          h(NumberInput, {
+            min: WEB_EDGE.min,
+            max: WEB_EDGE.max,
+            step: WEB_EDGE.step,
+            value: webEdge,
+            width: "90px",
+            "aria-label": "Image size in pixels",
+            title: "Long edge of rendered proofing images, and of public images while Export is set to Original",
+            onChange: setWebEdge,
+            onBlur: commitWebEdge,
+            onKeyDown: blurOnEnter
+          })
+        ),
+        h(
+          Field,
+          { label: "Quality" },
+          h(NumberInput, {
+            min: QUALITY.min,
+            max: QUALITY.max,
+            step: QUALITY.step,
+            value: quality,
+            width: "80px",
+            "aria-label": "JPEG quality",
+            title: "JPEG quality of proofing images, from 0.5 to 0.97",
+            onChange: setQuality,
+            onBlur: commitQuality,
+            onKeyDown: blurOnEnter
+          })
         )
       )
     );
@@ -573,21 +908,12 @@ var api2 = null;
 var React2 = null;
 var store = null;
 var stopCloud = null;
+var stopKeyWatch = null;
 function h2(...args) {
   return React2.createElement(...args);
 }
 var cat = () => api2.stores.useCatalogStore;
 var uiStore = () => api2.stores.useUIStore;
-function settings() {
-  const g = (k, f) => api2.settings.get(k, f);
-  return {
-    photographer: g("photographer", ""),
-    webEdge: Number(g("webEdge", 2048)) || 2048,
-    quality: Math.min(0.97, Math.max(0.5, Number(g("quality", 0.85)) || 0.85)),
-    source: g("source", "picks")
-    // picks | selected | all
-  };
-}
 async function previewBlob(photo) {
   if (photo.thumbnailBlob) return photo.thumbnailBlob;
   if (photo.thumbnailUrl) {
@@ -599,6 +925,7 @@ async function previewBlob(photo) {
   }
   return null;
 }
+var photoCount2 = (n) => `${n} photo${n === 1 ? "" : "s"}`;
 function activeFolder() {
   try {
     return uiStore().getState().activeFolder;
@@ -606,8 +933,12 @@ function activeFolder() {
     return null;
   }
 }
+function projectName() {
+  const s = api2.stores.useProjectStore.getState();
+  return s.name || s.tree && s.tree.name || "Project";
+}
 function folderLabel(f) {
-  return f == null ? "All Photos" : f === "" ? "Project root" : f;
+  return f == null ? "All Photos" : f === "" ? projectName() : f;
 }
 function showSubfolders() {
   try {
@@ -625,13 +956,14 @@ function inActiveFolder(p, f) {
 function sourcePhotos() {
   const c = cat().getState();
   const all = c.photos;
-  const s = settings();
+  const s = readPrefs(api2);
   if (s.source === "selected") return all.filter((p) => c.selectedIds.has(p.id));
   const f = activeFolder();
   const base = s.source === "all" ? all.filter((p) => p.flag !== "reject") : all.filter((p) => p.flag === "pick");
   return base.filter((p) => inActiveFolder(p, f));
 }
-function buildExportSettings(s) {
+function buildExportSettings(kind, s) {
+  if (kind === "proofing" && s.proofingImages !== "render") return null;
   if (!api2.export || typeof api2.export.getDefaultSettings !== "function") return null;
   let def = null;
   try {
@@ -640,113 +972,180 @@ function buildExportSettings(s) {
     return null;
   }
   if (!def) return null;
-  return publicRenderSettings(def, s.webEdge);
+  return kind === "public" ? publicRenderSettings(def, s.webEdge) : proofingRenderSettings(def, s.webEdge, s.quality);
 }
 function ensureCloudPoller() {
   if (stopCloud) return;
   stopCloud = startCloudPoller(api2, (info) => store.getState()._onApplied(info));
 }
+var errorMessage = (e) => e && e.message ? e.message : String(e);
+var EMPTY_FORM = { title: "", clientName: "", clientEmail: "" };
 function makeStore() {
   return api2.stores.create((set, get) => ({
     busy: false,
+    cancelling: false,
+    // Cancel was clicked; the photo being rendered still finishes
     progress: null,
+    // {phase: "render" | "upload", done, total} while publishing
+    controller: null,
     status: "",
+    statusTone: "info",
+    // "error" for a failure the connection may explain
+    errorEpoch: 0,
+    // the connection epoch a failed publish ran in
     lastApplied: null,
     // info from the poller (most recent applied decision)
-    setStatusMsg(status) {
-      set({ status });
+    draft: { mode: "proofing", ...EMPTY_FORM },
+    // Bumped when a publish clears the form, so its fields mount as new inputs.
+    // A cleared input keeps the browser's own undo history, and Ctrl+Z with no
+    // field focused would put the old entry back, doubled, into the form.
+    formKey: 0,
+    setDraft(patch) {
+      set({ draft: { ...get().draft, ...patch } });
     },
-    async publish(meta) {
+    setStatusMsg(status) {
+      set({ status, statusTone: "info" });
+    },
+    /** A failure the connection may explain, kept until a passing check from a
+     *  later epoch than `epoch`. */
+    failed(status, epoch) {
+      set({ status, statusTone: "error", errorEpoch: epoch });
+    },
+    /** A publish failure is cleared by a passing check from a later epoch:
+     *  after the URL or key changed, a check the person asked for, or the
+     *  Worker coming back. */
+    connectionIs(ok, epoch) {
+      const s = get();
+      if (ok && s.statusTone === "error" && epoch > s.errorEpoch) set({ status: "", statusTone: "info" });
+    },
+    async publish() {
       if (get().busy) return;
-      const kind = meta.kind === "public" ? "public" : "proofing";
+      const { mode, title, clientName, clientEmail } = get().draft;
+      const kind = mode === "public" ? "public" : "proofing";
       const photos = sourcePhotos();
       if (!photos.length) {
-        set({ status: "No photos match the selected source." });
+        set({ status: "No photos match the selected source.", statusTone: "info" });
         return;
       }
       if (!cloudReady(api2)) {
-        set({ status: "Add your Worker URL and key in Preferences \u2192 Web Tools." });
+        set({ status: "Add your Worker URL and key in Preferences \u25B8 Web Tools.", statusTone: "info" });
         return;
       }
-      set({ busy: true, status: "Preparing images\u2026", progress: null });
+      const controller = new AbortController();
+      set({ busy: true, cancelling: false, status: "", statusTone: "info", progress: null, controller });
       try {
-        const s = settings();
-        const exportSettings = kind === "public" ? buildExportSettings(s) : null;
-        const folder = folderLabel(activeFolder());
+        const s = readPrefs(api2);
         const published = await publishToCloud(api2, {
           kind,
-          title: meta.title,
-          client: meta.client,
+          title: title || "Untitled gallery",
+          client: { name: clientName, email: clientEmail },
           photographer: s.photographer,
           source: photos,
           webEdge: s.webEdge,
           quality: s.quality,
-          exportSettings,
-          folder,
+          exportSettings: buildExportSettings(kind, s),
+          folder: folderLabel(activeFolder()),
           getBlob: previewBlob,
-          onProgress: (done, total) => set({ progress: { done, total } }),
-          onStatus: (msg) => set({ status: msg })
+          signal: controller.signal,
+          onProgress: (progress) => set({ progress })
         });
         ensureCloudPoller();
-        set({ status: publishedStatus(published) });
+        set({ status: publishedStatus(published), statusTone: "info", draft: { ...get().draft, ...EMPTY_FORM }, formKey: get().formKey + 1 });
       } catch (e) {
-        set({ status: "Publish failed: " + (e && e.message ? e.message : String(e)) });
+        if (e && e.name === "AbortError") set({ status: "Publish cancelled.", statusTone: "info" });
+        else {
+          get().failed("Publish failed: " + errorMessage(e), connectionEpoch(api2));
+          if (e instanceof WorkerUnreachableError) recheckConnection(api2).catch(() => {
+          });
+        }
       } finally {
-        set({ busy: false, progress: null });
+        set({ busy: false, cancelling: false, progress: null, controller: null });
       }
     },
-    async unpublish(projectId) {
+    cancel() {
+      const c = get().controller;
+      if (!c || c.signal.aborted) return;
+      c.abort();
+      set({ cancelling: true });
+    },
+    async unpublish(g) {
+      const ok = await api2.ui.confirmDialog({
+        title: "Take this gallery off the web?",
+        message: g.kind === "proofing" && canApplyDecisions(api2, g) ? `"${g.title}" will be deleted from your Worker. Its link stops working, and a client decision not yet applied is lost. This can't be undone.` : `"${g.title}" will be deleted from your Worker. Its link stops working. This can't be undone.`,
+        confirmLabel: "Remove",
+        variant: "danger"
+      });
+      if (!ok) return;
       try {
-        await unpublishGallery(api2, projectId);
-        set({ status: "Gallery removed." });
+        await unpublishGallery(api2, g.projectId);
+        set({ status: "Gallery removed.", statusTone: "info" });
       } catch (e) {
-        set({ status: "Couldn't remove the gallery: " + (e && e.message ? e.message : String(e)) });
+        get().failed(`Couldn't remove "${g.title}": ${errorMessage(e)}.`, connectionEpoch(api2));
+        if (e instanceof WorkerUnreachableError) recheckConnection(api2).catch(() => {
+        });
       }
     },
     async checkNow() {
-      await checkCloudNow(api2, (info) => get()._onApplied(info));
-      if (!get().lastApplied) set({ status: "No new client decisions yet." });
+      const checkFailed = (conn2) => get().failed(`Couldn't check for client decisions. ${conn2.message}.`, conn2.epoch);
+      const conn = await recheckConnection(api2, { asked: true });
+      if (!conn.ok) {
+        checkFailed(conn);
+        return;
+      }
+      let applied = 0;
+      const lost = await checkCloudNow(api2, (info) => {
+        applied++;
+        get()._onApplied(info);
+      });
+      if (lost && !lost.ok) checkFailed(lost);
+      else if (!applied) set({ status: "No new client decisions yet.", statusTone: "info" });
     },
     _onApplied(info) {
-      const c = info.counts;
       set({
         lastApplied: info,
-        status: `Applied ${info.client || "client"}'s decision to "${info.title}": ${c.pick} pick, ${c.reject} reject, ${c.none} unset${info.unknown ? `, ${info.unknown} unmatched` : ""}.`
+        status: `Applied ${info.client || "client"}'s decision to "${info.title}": ${decisionSummary(info.counts)}${info.unknown ? `, ${info.unknown} unmatched` : ""}.`,
+        statusTone: "info"
       });
     }
   }));
 }
-var S = {
-  wrap: { padding: "10px", display: "flex", flexDirection: "column", gap: "10px", fontSize: "11px", color: "var(--color-text-primary)" },
-  sec: { display: "flex", flexDirection: "column", gap: "6px" },
-  secHead: { display: "flex", alignItems: "center", fontSize: "10px", textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--color-text-secondary)", borderBottom: "1px solid var(--color-border)", paddingBottom: "3px" },
-  row: { display: "flex", gap: "6px", alignItems: "center" },
-  status: { color: "var(--color-text-secondary)", minHeight: "26px", lineHeight: 1.4 },
-  dot: (color) => ({ width: "7px", height: "7px", borderRadius: "50%", background: color, flex: "0 0 auto" }),
-  share: { display: "flex", flexDirection: "column", gap: "6px", padding: "8px", border: "1px solid var(--color-accent)", borderRadius: "4px", background: "var(--color-surface-2)" },
-  shareUrl: { fontSize: "11px", color: "var(--color-accent)", wordBreak: "break-all", userSelect: "all" },
-  folderHead: { fontSize: "10px", color: "var(--color-text-muted)", display: "flex", alignItems: "center", gap: "4px", marginTop: "2px" }
-};
-function uiUnavailable2() {
-  return h2("div", { style: { padding: "10px", fontSize: "11px", color: "var(--color-text-muted)" } }, "Update Safelight to use this panel.");
+var TEXT_SM2 = "text-[11px]";
+var dot2 = (color) => ({ width: "7px", height: "7px", borderRadius: "50%", background: color, flex: "0 0 auto" });
+function busyLabel(progress, cancelling) {
+  if (cancelling) return "Cancelling\u2026";
+  if (!progress) return "Preparing\u2026";
+  const n = Math.min(progress.done + 1, progress.total);
+  return progress.phase === "render" ? `Rendering ${n} of ${progress.total}\u2026` : `Uploading ${n} of ${progress.total}\u2026`;
+}
+function setupTitle(state) {
+  if (state === "unconfigured") return "Deploy the gallery Worker once (see the Web Tools README), then paste its URL and key here.";
+  if (state === "ok" || state === "checking") return "The Worker URL, write key and gallery defaults, in Preferences \u25B8 Web Tools";
+  return "Check the Worker URL and write key in Preferences \u25B8 Web Tools";
 }
 function WebToolsPanel() {
-  if (!api2.ui) return uiUnavailable2();
-  const { Button, TextInput, SegmentedControl, ProgressBar } = api2.ui;
-  const Badge = api2.ui.Badge || (({ children }) => h2("span", { style: { fontSize: "9px", color: "var(--color-text-secondary)" } }, children));
+  const { Button, TextInput, SegmentedControl, ProgressBar, Badge, Card, Stack, Row, tokens: t } = api2.ui;
+  const { Panel } = api2.components;
   const { useState, useEffect } = React2;
-  const selectedIds = cat()((s2) => s2.selectedIds);
+  cat()((s2) => s2.selectedIds);
   cat()((s2) => s2.photos);
   const curFolder = uiStore()((s2) => s2.activeFolder);
+  api2.stores.useProjectStore((s2) => s2.name);
   const busy = store((s2) => s2.busy);
+  const cancelling = store((s2) => s2.cancelling);
   const progress = store((s2) => s2.progress);
   const status = store((s2) => s2.status);
+  const statusTone = store((s2) => s2.statusTone);
   const lastApplied = store((s2) => s2.lastApplied);
+  const draft = store((s2) => s2.draft);
+  const formKey = store((s2) => s2.formKey);
   const st = store.getState();
   const [, setTick] = useState(0);
-  useEffect(() => api2.settings.onChange(() => setTick((t) => t + 1)), []);
+  useEffect(() => api2.settings.onChange(() => setTick((n) => n + 1)), []);
   const conn = useConnection(React2, api2);
-  const s = settings();
+  useEffect(() => {
+    if (conn.state !== "checking") st.connectionIs(conn.ok, conn.epoch);
+  });
+  const s = readPrefs(api2);
   const cloudOk = cloudReady(api2);
   const cfg = cloudConfig(api2);
   const copy = (text) => {
@@ -764,77 +1163,93 @@ function WebToolsPanel() {
   };
   const openSetup = () => {
     try {
-      api2.preferences && api2.preferences.open && api2.preferences.open("web-tools");
+      if (api2.preferences && api2.preferences.open) api2.preferences.open("web-tools");
     } catch {
     }
   };
-  const [mode, setMode] = useState("proofing");
-  const [title, setTitle] = useState("");
-  const [clientName, setClientName] = useState("");
-  const [clientEmail, setClientEmail] = useState("");
+  const mode = draft.mode;
   const count = sourcePhotos().length;
   const sourceLabel = s.source === "selected" ? "selected photos" : s.source === "all" ? "all (non-rejected)" : "your picks";
   const galleries = listGalleries(api2);
   const groups = [];
   const byFolder = /* @__PURE__ */ new Map();
   for (const g of galleries) {
-    const key = g.folder || "All Photos";
-    if (!byFolder.has(key)) {
-      byFolder.set(key, []);
-      groups.push(key);
+    const key2 = g.folder || "All Photos";
+    if (!byFolder.has(key2)) {
+      byFolder.set(key2, []);
+      groups.push(key2);
     }
-    byFolder.get(key).push(g);
+    byFolder.get(key2).push(g);
   }
+  const linkStyle = { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 };
+  const secondary = { color: t.textSecondary };
   const renderGallery = (g) => {
     const url = cloudShareLink(cfg, g.projectId, g.token);
-    const decision = g.lastInfo ? `${g.lastInfo.client || "Client"}: ${g.lastInfo.counts.pick} pick \xB7 ${g.lastInfo.counts.reject} reject${g.lastInfo.note ? ` \u2014 \u201C${g.lastInfo.note}\u201D` : ""}` : "Awaiting client decision\u2026";
+    const decision = g.lastInfo ? `${g.lastInfo.client || "Client"}: ${decisionSummary(g.lastInfo.counts)}${g.lastInfo.note ? ` \u2014 \u201C${g.lastInfo.note}\u201D` : ""}` : canApplyDecisions(api2, g) ? "Awaiting client decision\u2026" : "Client decisions can't be applied to this older gallery";
     return h2(
-      "div",
-      { key: g.projectId, style: S.share },
+      Card,
+      { key: g.projectId },
       h2(
-        "div",
-        { style: S.row },
-        h2("span", { style: { flex: 1, fontWeight: 600, wordBreak: "break-word" } }, g.title),
-        h2(Badge, null, g.kind === "public" ? "Public" : "Proofing")
-      ),
-      h2("div", { style: { fontSize: "10px", color: "var(--color-text-secondary)" } }, `${g.count} photo${g.count === 1 ? "" : "s"}`),
-      url ? h2(
-        React2.Fragment,
-        null,
-        h2("div", { style: S.shareUrl, title: url }, url),
+        Stack,
+        { gap: 6 },
         h2(
-          "div",
-          { style: S.row },
-          h2(Button, { variant: "primary", size: "sm", onClick: () => openUrl(url) }, "Open"),
-          h2(Button, { size: "sm", onClick: () => copy(url) }, "Copy"),
-          h2("span", { style: { flex: 1 } }),
-          h2(Button, { variant: "ghost", size: "sm", onClick: () => st.unpublish(g.projectId) }, "Remove")
-        )
-      ) : h2("div", { style: { fontSize: "10px", color: "var(--color-warning, #d29922)" } }, "Add your Worker URL + key to get the link."),
-      g.kind === "proofing" ? h2("div", { style: { fontSize: "10px", color: "var(--color-text-secondary)" } }, decision) : null
+          Row,
+          { gap: 6 },
+          h2("span", { style: { flex: 1, fontWeight: 600, wordBreak: "break-word" } }, g.title),
+          h2(Badge, null, g.kind === "public" ? "Public" : "Proofing")
+        ),
+        g.count > 0 ? h2("div", { style: secondary }, photoCount2(g.count)) : null,
+        url ? h2(
+          React2.Fragment,
+          null,
+          h2("div", { style: linkStyle }, displayLink(url)),
+          h2(
+            Row,
+            { gap: 6, wrap: true },
+            h2(Button, { variant: "primary", size: "sm", onClick: () => openUrl(url) }, "Open"),
+            h2(Button, { size: "sm", onClick: () => copy(url), title: g.token ? "Copy the client's link, with their access token" : "Copy the gallery's link" }, "Copy"),
+            h2(
+              "span",
+              { style: { marginLeft: "auto" } },
+              h2(Button, {
+                variant: "ghost",
+                size: "sm",
+                onClick: () => st.unpublish(g),
+                title: "Delete this gallery from the web: its link stops working"
+              }, "Remove")
+            )
+          )
+        ) : h2("div", { style: { color: warningColour(t) } }, "Add your Worker URL + key to get the link."),
+        g.kind === "proofing" ? h2("div", { style: secondary }, decision) : null
+      )
     );
   };
-  return /* @__PURE__ */ h2("div", { style: S.wrap }, /* @__PURE__ */ h2("div", { style: S.sec }, /* @__PURE__ */ h2("div", { style: S.secHead }, /* @__PURE__ */ h2("span", { style: { flex: 1 } }, "Status"), /* @__PURE__ */ h2(Button, { variant: "ghost", size: "sm", onClick: openSetup }, "Set up")), /* @__PURE__ */ h2("div", { style: S.row }, /* @__PURE__ */ h2("span", { style: S.dot(connColor(conn.state)) }), /* @__PURE__ */ h2("span", { style: { flex: 1, color: "var(--color-text-secondary)" } }, conn.ok ? "Ready to publish" : conn.message)), conn.state === "unconfigured" && /* @__PURE__ */ h2("div", { style: { color: "var(--color-warning, #d29922)", fontSize: "10px" } }, "Deploy the Worker once (", /* @__PURE__ */ h2("code", null, "npm run deploy-worker"), "), then paste its URL + key under ", /* @__PURE__ */ h2("b", null, "Set up"), "."), !conn.ok && conn.state !== "unconfigured" && conn.state !== "checking" && /* @__PURE__ */ h2("div", { style: { color: "#f0506e", fontSize: "10px" } }, conn.message, " \u2014 check the URL + key under ", /* @__PURE__ */ h2("b", null, "Set up"), ".")), /* @__PURE__ */ h2("div", { style: S.sec }, /* @__PURE__ */ h2("div", { style: S.secHead }, "New gallery"), /* @__PURE__ */ h2(
+  return /* @__PURE__ */ h2("div", { className: TEXT_SM2, style: { color: t.textPrimary } }, /* @__PURE__ */ h2(Panel, { title: "Status" }, /* @__PURE__ */ h2(Row, { gap: 6 }, /* @__PURE__ */ h2("span", { style: dot2(connColor(conn.state, t)) }), /* @__PURE__ */ h2("span", { style: { flex: 1, ...secondary } }, conn.ok ? "Ready to publish" : conn.message), /* @__PURE__ */ h2(Button, { variant: "ghost", size: "sm", onClick: openSetup, title: setupTitle(conn.state) }, "Set up"))), /* @__PURE__ */ h2(Panel, { title: "New gallery" }, /* @__PURE__ */ h2(Stack, { gap: 8 }, /* @__PURE__ */ h2(
     SegmentedControl,
     {
       value: mode,
-      onChange: setMode,
-      size: "sm",
+      onChange: (v) => st.setDraft({ mode: v }),
       options: [
         { value: "proofing", label: "Proofing", title: "Client picks/rejects come back to you" },
-        { value: "public", label: "Public", title: "A public portfolio gallery (no client review)" }
+        { value: "public", label: "Public", title: "A public portfolio gallery (no client review), rendered at your export resolution and quality (Preferences \u25B8 Export)" }
       ]
     }
-  ), /* @__PURE__ */ h2(TextInput, { placeholder: "Gallery title", value: title, onChange: setTitle }), mode === "proofing" && /* @__PURE__ */ h2(React2.Fragment, null, /* @__PURE__ */ h2(TextInput, { placeholder: "Client name", value: clientName, onChange: setClientName }), /* @__PURE__ */ h2(TextInput, { placeholder: "Client email (optional)", value: clientEmail, onChange: setClientEmail })), /* @__PURE__ */ h2("div", { style: { color: "var(--color-text-secondary)" } }, "Source: ", /* @__PURE__ */ h2("b", null, sourceLabel), s.source !== "selected" && /* @__PURE__ */ h2(React2.Fragment, null, " in ", /* @__PURE__ */ h2("b", null, folderLabel(curFolder))), " ", "\u2014 ", count, " photo", count === 1 ? "" : "s", s.source === "selected" ? ` (${selectedIds.size} selected)` : ""), mode === "public" && /* @__PURE__ */ h2("div", { style: { fontSize: "10px", color: "var(--color-text-muted)" } }, "Rendered at your export resolution/quality (Preferences \u25B8 Export)."), /* @__PURE__ */ h2(
-    Button,
+  ), /* @__PURE__ */ h2(TextInput, { key: `title-${formKey}`, placeholder: "Gallery title", value: draft.title, onChange: (v) => st.setDraft({ title: v }) }), mode === "proofing" && /* @__PURE__ */ h2(React2.Fragment, null, /* @__PURE__ */ h2(TextInput, { key: `client-${formKey}`, placeholder: "Client name", value: draft.clientName, onChange: (v) => st.setDraft({ clientName: v }) }), /* @__PURE__ */ h2(TextInput, { key: `email-${formKey}`, placeholder: "Client email (optional)", value: draft.clientEmail, onChange: (v) => st.setDraft({ clientEmail: v }) })), /* @__PURE__ */ h2("div", { style: secondary }, "Source: ", /* @__PURE__ */ h2("b", null, sourceLabel), s.source !== "selected" && /* @__PURE__ */ h2(React2.Fragment, null, " in ", /* @__PURE__ */ h2("b", null, folderLabel(curFolder))), ` \u2014 ${photoCount2(count)}`), /* @__PURE__ */ h2(Button, { variant: "primary", full: true, disabled: busy || !conn.ok || !count, onClick: () => st.publish() }, busy ? busyLabel(progress, cancelling) : `Publish ${mode === "public" ? "portfolio" : "proofing"} \xB7 ${photoCount2(count)}`), busy && /* @__PURE__ */ h2(Row, { gap: 6 }, /* @__PURE__ */ h2("div", { style: { flex: 1, minWidth: 0 } }, /* @__PURE__ */ h2(
+    ProgressBar,
     {
-      variant: "primary",
-      full: true,
-      disabled: busy || !cloudOk || !count,
-      onClick: () => st.publish({ kind: mode, title: title || "Untitled gallery", client: { name: clientName, email: clientEmail } })
+      label: busyLabel(progress, cancelling),
+      indeterminate: cancelling || !progress || progress.done === 0,
+      value: progress && progress.total ? progress.done / progress.total : 0
+    }
+  )), /* @__PURE__ */ h2(Button, { size: "sm", disabled: cancelling, onClick: () => st.cancel(), title: "Stop the publish once the photo in hand is done; anything already uploaded is taken down" }, "Cancel")))), galleries.length > 0 && /* @__PURE__ */ h2(Panel, { title: "Your galleries" }, /* @__PURE__ */ h2(Stack, { gap: 8 }, groups.map((folder) => /* @__PURE__ */ h2(React2.Fragment, { key: folder }, /* @__PURE__ */ h2("div", { style: { color: t.textMuted, marginTop: "2px" } }, folder), byFolder.get(folder).map(renderGallery))))), /* @__PURE__ */ h2(Panel, { title: "Client decisions" }, /* @__PURE__ */ h2(Stack, { gap: 8 }, /* @__PURE__ */ h2(Row, { gap: 6 }, /* @__PURE__ */ h2(Button, { size: "sm", disabled: !cloudOk, onClick: () => st.checkNow(), title: "Every gallery is also checked for client replies automatically" }, "Check now")), lastApplied && /* @__PURE__ */ h2("div", { style: secondary }, "Last: ", lastApplied.client || "client", " \u2192 \u201C", lastApplied.title, "\u201D", lastApplied.note ? /* @__PURE__ */ h2("div", { style: { fontStyle: "italic", marginTop: "3px" } }, "\u201C", lastApplied.note, "\u201D") : null))), /* @__PURE__ */ h2(
+    "p",
+    {
+      role: "status",
+      "aria-live": "polite",
+      style: status ? { margin: 0, padding: "12px", lineHeight: 1.4, color: statusTone === "error" ? dangerColour(t) : t.textSecondary } : { margin: 0 }
     },
-    busy ? progress ? `Uploading ${progress.done}/${progress.total}\u2026` : "Working\u2026" : `Publish ${mode === "public" ? "portfolio" : "proofing"} \xB7 ${count} photo${count === 1 ? "" : "s"}`
-  ), busy && progress && /* @__PURE__ */ h2(ProgressBar, { value: progress.total ? progress.done / progress.total : 0 })), galleries.length > 0 && /* @__PURE__ */ h2("div", { style: S.sec }, /* @__PURE__ */ h2("div", { style: S.secHead }, "Your galleries"), groups.map((folder) => /* @__PURE__ */ h2(React2.Fragment, { key: folder }, /* @__PURE__ */ h2("div", { style: S.folderHead }, folder), byFolder.get(folder).map(renderGallery)))), /* @__PURE__ */ h2("div", { style: S.sec }, /* @__PURE__ */ h2("div", { style: S.secHead }, "Client decisions"), /* @__PURE__ */ h2("div", { style: S.row }, /* @__PURE__ */ h2(Button, { size: "sm", disabled: !cloudOk, onClick: () => st.checkNow() }, "Check now"), /* @__PURE__ */ h2("span", { style: { flex: 1, color: "var(--color-text-secondary)", fontSize: "10px" } }, "Auto-checks every gallery for replies")), lastApplied && /* @__PURE__ */ h2("div", { style: { color: "var(--color-text-secondary)" } }, "Last: ", lastApplied.client || "client", " \u2192 \u201C", lastApplied.title, "\u201D", lastApplied.note ? /* @__PURE__ */ h2("div", { style: { fontStyle: "italic", marginTop: "3px" } }, "\u201C", lastApplied.note, "\u201D") : null)), /* @__PURE__ */ h2("div", { style: S.status }, status));
+    status
+  ));
 }
 function withBoundary(Comp, label) {
   return class extends React2.Component {
@@ -847,13 +1262,14 @@ function withBoundary(Comp, label) {
     }
     render() {
       if (!this.state.err) return React2.createElement(Comp, this.props);
+      const t = api2.ui.tokens;
       return React2.createElement(
         "div",
-        { style: { padding: "10px", fontSize: "11px", color: "var(--color-text-primary)" } },
-        React2.createElement("div", { style: { color: "#f0506e", marginBottom: "6px" } }, `Web Tools ${label} error \u2014 please report this:`),
+        { className: TEXT_SM2, style: { padding: "12px", color: t.textPrimary } },
+        React2.createElement("div", { style: { color: dangerColour(t), marginBottom: "6px" } }, `Web Tools ${label} error \u2014 please report this:`),
         React2.createElement(
           "pre",
-          { style: { whiteSpace: "pre-wrap", fontSize: "10px", color: "var(--color-text-secondary)" } },
+          { style: { whiteSpace: "pre-wrap", color: t.textSecondary } },
           String(this.state.err && this.state.err.message || this.state.err)
         )
       );
@@ -876,13 +1292,25 @@ function activate(_api) {
     keywords: ["gallery", "proofing", "publish", "client", "cloudflare", "worker"],
     component: withBoundary(makeSetupWizard({ React: React2, store, api: api2 }), "settings")
   });
-  ensureCloudPoller();
+  stopKeyWatch = watchWriteKey(api2);
+  const activeApi = api2;
+  loadWriteKey(api2).catch(() => {
+  }).then(() => {
+    if (api2 === activeApi) ensureCloudPoller();
+  });
 }
 function deactivate() {
   if (stopCloud) {
     stopCloud();
     stopCloud = null;
   }
+  if (stopKeyWatch) {
+    stopKeyWatch();
+    stopKeyWatch = null;
+  }
+  stopConnectionMonitor();
+  if (store) store.getState().cancel();
+  forgetWriteKey();
   api2 = null;
   React2 = null;
   store = null;

@@ -2,43 +2,39 @@
 //
 // Publishes proofing or public galleries from the Library straight to your
 // Cloudflare Worker, and polls the Worker for the client's picks/rejects,
-// applying them to the catalogue. The app's CSP allows the Worker origin, so the
-// extension talks to it directly — no local helper, folder, or per-gallery setup.
+// applying them to the catalogue. The app's CSP lets extensions reach
+// https://*.workers.dev, so the extension talks to the Worker directly — no
+// local helper, folder, or per-gallery setup.
 //
 // Galleries are folder-scoped and several can be live at once: publish one
 // folder's picks, switch folders and keep editing, and each gallery's decisions
 // sync back independently. The "Your galleries" list shows them grouped by folder.
 //
-// Set up once: deploy the Worker (`npm run deploy-worker`, or the manual steps in
-// the README), then paste the Worker URL + write key in Preferences → Web Tools.
+// Set up once: deploy the Worker (see the README), then paste the Worker URL +
+// write key in Preferences ▸ Web Tools.
 //
 // Built with esbuild (`npm run build`); JSX → h(...). React comes from api.react.
 
 import {
-  publishToCloud, publishedStatus, publicRenderSettings, startCloudPoller, checkCloudNow, cloudReady, cloudConfig,
-  cloudShareLink, useConnection, connColor, listGalleries, unpublishGallery,
+  publishToCloud, publishedStatus, publicRenderSettings, proofingRenderSettings, startCloudPoller, checkCloudNow,
+  cloudReady, cloudConfig, cloudShareLink, displayLink, useConnection, connColor, listGalleries,
+  unpublishGallery, decisionSummary, recheckConnection, connectionEpoch, stopConnectionMonitor, WorkerUnreachableError,
+  canApplyDecisions, dangerColour, warningColour,
 } from "./cloud.js";
+import { readPrefs } from "./prefs.js";
+import { loadWriteKey, watchWriteKey, forgetWriteKey } from "./write-key.js";
 import { makeSetupWizard } from "./SetupWizard.jsx";
 
 let api = null;
 let React = null;
 let store = null;
 let stopCloud = null;
+let stopKeyWatch = null;
 
 function h(...args) { return React.createElement(...args); }
 
 const cat = () => api.stores.useCatalogStore;
 const uiStore = () => api.stores.useUIStore;
-
-function settings() {
-  const g = (k, f) => api.settings.get(k, f);
-  return {
-    photographer: g("photographer", ""),
-    webEdge: Number(g("webEdge", 2048)) || 2048,
-    quality: Math.min(0.97, Math.max(0.5, Number(g("quality", 0.85)) || 0.85)),
-    source: g("source", "picks"), // picks | selected | all
-  };
-}
 
 /** Best available in-catalog preview pixels for a photo, as a Blob. Used by the
  *  proofing path (and as a fallback when a full-res render isn't available). */
@@ -50,13 +46,20 @@ async function previewBlob(photo) {
   return null;
 }
 
+const photoCount = (n) => `${n} photo${n === 1 ? "" : "s"}`;
+
 // ── Folder scoping ────────────────────────────────────────────────────────────
 // Galleries are organized per folder: picks/all are scoped to the Library's
 // active folder so each gallery covers one shoot. Mirrors core's inFolder()
 // (visible-photos.ts) including the showSubfolderPhotos preference.
 
 function activeFolder() { try { return uiStore().getState().activeFolder; } catch { return null; } }
-function folderLabel(f) { return f == null ? "All Photos" : f === "" ? "Project root" : f; }
+/** The project's top folder by the name the Folders panel gives it. */
+function projectName() {
+  const s = api.stores.useProjectStore.getState();
+  return s.name || (s.tree && s.tree.name) || "Project";
+}
+function folderLabel(f) { return f == null ? "All Photos" : f === "" ? projectName() : f; }
 function showSubfolders() { try { return !!api.stores.useSettings.getState().showSubfolderPhotos; } catch { return false; } }
 function inActiveFolder(p, f) {
   if (f == null) return true; // "All Photos"
@@ -69,7 +72,7 @@ function inActiveFolder(p, f) {
 function sourcePhotos() {
   const c = cat().getState();
   const all = c.photos;
-  const s = settings();
+  const s = readPrefs(api);
   // An explicit selection is taken verbatim — folder scoping would be surprising.
   if (s.source === "selected") return all.filter((p) => c.selectedIds.has(p.id));
   const f = activeFolder();
@@ -77,14 +80,16 @@ function sourcePhotos() {
   return base.filter((p) => inActiveFolder(p, f));
 }
 
-/** Export settings for a public render (see publicRenderSettings). Returns null
- *  when the host predates api.export. */
-function buildExportSettings(s) {
+/** Render settings for a publish, or null to publish the catalogue previews:
+ *  a public gallery renders at the Export settings, a proofing one at the
+ *  Image size when Preferences ▸ Web Tools asks for rendered proofing images. */
+function buildExportSettings(kind, s) {
+  if (kind === "proofing" && s.proofingImages !== "render") return null;
   if (!api.export || typeof api.export.getDefaultSettings !== "function") return null;
   let def = null;
   try { def = api.export.getDefaultSettings(); } catch { return null; }
   if (!def) return null;
-  return publicRenderSettings(def, s.webEdge);
+  return kind === "public" ? publicRenderSettings(def, s.webEdge) : proofingRenderSettings(def, s.webEdge, s.quality);
 }
 
 function ensureCloudPoller() {
@@ -92,125 +97,180 @@ function ensureCloudPoller() {
   stopCloud = startCloudPoller(api, (info) => store.getState()._onApplied(info));
 }
 
+const errorMessage = (e) => (e && e.message ? e.message : String(e));
+
 // ── Store ─────────────────────────────────────────────────────────────────────
+// The New gallery form lives here, not in the panel's state, so it survives the
+// panel being floated, docked or the module switched.
+const EMPTY_FORM = { title: "", clientName: "", clientEmail: "" };
+
 function makeStore() {
   return api.stores.create((set, get) => ({
     busy: false,
-    progress: null,
+    cancelling: false, // Cancel was clicked; the photo being rendered still finishes
+    progress: null, // {phase: "render" | "upload", done, total} while publishing
+    controller: null,
     status: "",
+    statusTone: "info", // "error" for a failure the connection may explain
+    errorEpoch: 0, // the connection epoch a failed publish ran in
     lastApplied: null, // info from the poller (most recent applied decision)
+    draft: { mode: "proofing", ...EMPTY_FORM },
+    // Bumped when a publish clears the form, so its fields mount as new inputs.
+    // A cleared input keeps the browser's own undo history, and Ctrl+Z with no
+    // field focused would put the old entry back, doubled, into the form.
+    formKey: 0,
 
-    setStatusMsg(status) { set({ status }); },
+    setDraft(patch) { set({ draft: { ...get().draft, ...patch } }); },
+    setStatusMsg(status) { set({ status, statusTone: "info" }); },
 
-    async publish(meta) {
+    /** A failure the connection may explain, kept until a passing check from a
+     *  later epoch than `epoch`. */
+    failed(status, epoch) { set({ status, statusTone: "error", errorEpoch: epoch }); },
+
+    /** A publish failure is cleared by a passing check from a later epoch:
+     *  after the URL or key changed, a check the person asked for, or the
+     *  Worker coming back. */
+    connectionIs(ok, epoch) {
+      const s = get();
+      if (ok && s.statusTone === "error" && epoch > s.errorEpoch) set({ status: "", statusTone: "info" });
+    },
+
+    async publish() {
       if (get().busy) return;
-      const kind = meta.kind === "public" ? "public" : "proofing";
+      const { mode, title, clientName, clientEmail } = get().draft;
+      const kind = mode === "public" ? "public" : "proofing";
       const photos = sourcePhotos();
-      if (!photos.length) { set({ status: "No photos match the selected source." }); return; }
-      if (!cloudReady(api)) { set({ status: "Add your Worker URL and key in Preferences → Web Tools." }); return; }
+      if (!photos.length) { set({ status: "No photos match the selected source.", statusTone: "info" }); return; }
+      if (!cloudReady(api)) { set({ status: "Add your Worker URL and key in Preferences ▸ Web Tools.", statusTone: "info" }); return; }
 
-      // progress stays null until the upload phase drives the bar; the render
-      // phase (public) reports through onStatus instead, so the button/bar don't
-      // claim "Uploading" while images are still rendering.
-      set({ busy: true, status: "Preparing images…", progress: null });
+      const controller = new AbortController();
+      set({ busy: true, cancelling: false, status: "", statusTone: "info", progress: null, controller });
       try {
-        const s = settings();
-        const exportSettings = kind === "public" ? buildExportSettings(s) : null;
-        const folder = folderLabel(activeFolder());
+        const s = readPrefs(api);
         const published = await publishToCloud(api, {
-          kind, title: meta.title, client: meta.client, photographer: s.photographer,
-          source: photos, webEdge: s.webEdge, quality: s.quality, exportSettings, folder,
-          getBlob: previewBlob,
-          onProgress: (done, total) => set({ progress: { done, total } }),
-          onStatus: (msg) => set({ status: msg }),
+          kind, title: title || "Untitled gallery", client: { name: clientName, email: clientEmail },
+          photographer: s.photographer, source: photos, webEdge: s.webEdge, quality: s.quality,
+          exportSettings: buildExportSettings(kind, s), folder: folderLabel(activeFolder()),
+          getBlob: previewBlob, signal: controller.signal,
+          onProgress: (progress) => set({ progress }),
         });
         ensureCloudPoller();
-        set({ status: publishedStatus(published) });
+        set({ status: publishedStatus(published), statusTone: "info", draft: { ...get().draft, ...EMPTY_FORM }, formKey: get().formKey + 1 });
       } catch (e) {
-        set({ status: "Publish failed: " + (e && e.message ? e.message : String(e)) });
+        if (e && e.name === "AbortError") set({ status: "Publish cancelled.", statusTone: "info" });
+        else {
+          get().failed("Publish failed: " + errorMessage(e), connectionEpoch(api));
+          if (e instanceof WorkerUnreachableError) recheckConnection(api).catch(() => {});
+        }
       } finally {
-        set({ busy: false, progress: null });
+        set({ busy: false, cancelling: false, progress: null, controller: null });
       }
     },
 
-    async unpublish(projectId) {
+    cancel() {
+      const c = get().controller;
+      if (!c || c.signal.aborted) return;
+      c.abort();
+      set({ cancelling: true });
+    },
+
+    async unpublish(g) {
+      const ok = await api.ui.confirmDialog({
+        title: "Take this gallery off the web?",
+        message: g.kind === "proofing" && canApplyDecisions(api, g)
+          ? `"${g.title}" will be deleted from your Worker. Its link stops working, and a client decision not yet applied is lost. This can't be undone.`
+          : `"${g.title}" will be deleted from your Worker. Its link stops working. This can't be undone.`,
+        confirmLabel: "Remove",
+        variant: "danger",
+      });
+      if (!ok) return;
       try {
-        await unpublishGallery(api, projectId);
-        set({ status: "Gallery removed." });
+        await unpublishGallery(api, g.projectId);
+        set({ status: "Gallery removed.", statusTone: "info" });
       } catch (e) {
-        set({ status: "Couldn't remove the gallery: " + (e && e.message ? e.message : String(e)) });
+        get().failed(`Couldn't remove "${g.title}": ${errorMessage(e)}.`, connectionEpoch(api));
+        if (e instanceof WorkerUnreachableError) recheckConnection(api).catch(() => {});
       }
     },
 
     async checkNow() {
-      await checkCloudNow(api, (info) => get()._onApplied(info));
-      if (!get().lastApplied) set({ status: "No new client decisions yet." });
+      const checkFailed = (conn) => get().failed(`Couldn't check for client decisions. ${conn.message}.`, conn.epoch);
+      const conn = await recheckConnection(api, { asked: true });
+      if (!conn.ok) { checkFailed(conn); return; }
+      let applied = 0;
+      const lost = await checkCloudNow(api, (info) => { applied++; get()._onApplied(info); });
+      if (lost && !lost.ok) checkFailed(lost);
+      else if (!applied) set({ status: "No new client decisions yet.", statusTone: "info" });
     },
 
     _onApplied(info) {
-      const c = info.counts;
       set({
         lastApplied: info,
-        status: `Applied ${info.client || "client"}'s decision to "${info.title}": ${c.pick} pick, ${c.reject} reject, ${c.none} unset${info.unknown ? `, ${info.unknown} unmatched` : ""}.`,
+        status: `Applied ${info.client || "client"}'s decision to "${info.title}": ${decisionSummary(info.counts)}${info.unknown ? `, ${info.unknown} unmatched` : ""}.`,
+        statusTone: "info",
       });
     },
   }));
 }
 
 // ── UI ──────────────────────────────────────────────────────────────────────
-// Generic controls (buttons, inputs, segmented control, progress bar) come from
-// the shared core UI kit (api.ui) so they match the app exactly. Only the
-// domain-specific bits below — the status dot, share box, etc. — stay hand-rolled.
-const S = {
-  wrap: { padding: "10px", display: "flex", flexDirection: "column", gap: "10px", fontSize: "11px", color: "var(--color-text-primary)" },
-  sec: { display: "flex", flexDirection: "column", gap: "6px" },
-  secHead: { display: "flex", alignItems: "center", fontSize: "10px", textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--color-text-secondary)", borderBottom: "1px solid var(--color-border)", paddingBottom: "3px" },
-  row: { display: "flex", gap: "6px", alignItems: "center" },
-  status: { color: "var(--color-text-secondary)", minHeight: "26px", lineHeight: 1.4 },
-  dot: (color) => ({ width: "7px", height: "7px", borderRadius: "50%", background: color, flex: "0 0 auto" }),
-  share: { display: "flex", flexDirection: "column", gap: "6px", padding: "8px", border: "1px solid var(--color-accent)", borderRadius: "4px", background: "var(--color-surface-2)" },
-  shareUrl: { fontSize: "11px", color: "var(--color-accent)", wordBreak: "break-all", userSelect: "all" },
-  folderHead: { fontSize: "10px", color: "var(--color-text-muted)", display: "flex", alignItems: "center", gap: "4px", marginTop: "2px" },
-};
+// Groups are core Panels, as in Export; controls come from the kit (api.ui).
+// Only the status dot, the share link and the status line are styled here.
 
-/** Shown when the host core predates the api.ui kit this panel relies on. */
-function uiUnavailable() {
-  return h("div", { style: { padding: "10px", fontSize: "11px", color: "var(--color-text-muted)" } }, "Update Safelight to use this panel.");
+// The dock sets no type size for a panel body. `text-[11px]` is core's class,
+// so its CSS exists, and Accessibility ▸ Larger text raises it to 13px with the
+// rest of the interface; an inline size would stay at 11px.
+const TEXT_SM = "text-[11px]";
+
+const dot = (color) => ({ width: "7px", height: "7px", borderRadius: "50%", background: color, flex: "0 0 auto" });
+
+function busyLabel(progress, cancelling) {
+  if (cancelling) return "Cancelling…";
+  if (!progress) return "Preparing…";
+  const n = Math.min(progress.done + 1, progress.total);
+  return progress.phase === "render" ? `Rendering ${n} of ${progress.total}…` : `Uploading ${n} of ${progress.total}…`;
+}
+
+function setupTitle(state) {
+  if (state === "unconfigured") return "Deploy the gallery Worker once (see the Web Tools README), then paste its URL and key here.";
+  if (state === "ok" || state === "checking") return "The Worker URL, write key and gallery defaults, in Preferences ▸ Web Tools";
+  return "Check the Worker URL and write key in Preferences ▸ Web Tools";
 }
 
 function WebToolsPanel() {
-  if (!api.ui) return uiUnavailable();
-  const { Button, TextInput, SegmentedControl, ProgressBar } = api.ui;
-  const Badge = api.ui.Badge || (({ children }) => h("span", { style: { fontSize: "9px", color: "var(--color-text-secondary)" } }, children));
+  const { Button, TextInput, SegmentedControl, ProgressBar, Badge, Card, Stack, Row, tokens: t } = api.ui;
+  const { Panel } = api.components;
   const { useState, useEffect } = React;
-  const selectedIds = cat()((s) => s.selectedIds);
+  cat()((s) => s.selectedIds); // re-render when the selection changes
   cat()((s) => s.photos); // re-render when the catalogue changes
   const curFolder = uiStore()((s) => s.activeFolder); // re-render when the folder changes
+  api.stores.useProjectStore((s) => s.name); // re-render when the project changes
 
   const busy = store((s) => s.busy);
+  const cancelling = store((s) => s.cancelling);
   const progress = store((s) => s.progress);
   const status = store((s) => s.status);
+  const statusTone = store((s) => s.statusTone);
   const lastApplied = store((s) => s.lastApplied);
+  const draft = store((s) => s.draft);
+  const formKey = store((s) => s.formKey);
   const st = store.getState();
 
   const [, setTick] = useState(0);
-  useEffect(() => api.settings.onChange(() => setTick((t) => t + 1)), []);
+  useEffect(() => api.settings.onChange(() => setTick((n) => n + 1)), []);
   const conn = useConnection(React, api);
-  const s = settings();
+  useEffect(() => { if (conn.state !== "checking") st.connectionIs(conn.ok, conn.epoch); });
+  const s = readPrefs(api);
 
   const cloudOk = cloudReady(api);
   const cfg = cloudConfig(api);
-  const copy = (text) => { try { navigator.clipboard.writeText(text); st.setStatusMsg("Link copied."); } catch {} };
+  const copy = (text) => { try { navigator.clipboard.writeText(text); st.setStatusMsg("Link copied."); } catch { /* no clipboard; the link is still under Open */ } };
   // Only open absolute http(s) links — a schemeless URL would resolve against the
   // app:// origin and open a new app window instead of the system browser.
-  const openUrl = (u) => { try { if (/^https?:\/\//i.test(u)) window.open(u, "_blank", "noopener"); } catch {} };
-  const openSetup = () => { try { api.preferences && api.preferences.open && api.preferences.open("web-tools"); } catch {} };
+  const openUrl = (u) => { try { if (/^https?:\/\//i.test(u)) window.open(u, "_blank", "noopener"); } catch { /* nothing to open */ } };
+  const openSetup = () => { try { if (api.preferences && api.preferences.open) api.preferences.open("web-tools"); } catch { /* Preferences unavailable */ } };
 
-  const [mode, setMode] = useState("proofing"); // proofing | public
-  const [title, setTitle] = useState("");
-  const [clientName, setClientName] = useState("");
-  const [clientEmail, setClientEmail] = useState("");
-
+  const mode = draft.mode;
   const count = sourcePhotos().length;
   const sourceLabel = s.source === "selected" ? "selected photos" : s.source === "all" ? "all (non-rejected)" : "your picks";
 
@@ -225,126 +285,121 @@ function WebToolsPanel() {
     byFolder.get(key).push(g);
   }
 
+  const linkStyle = { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 };
+  const secondary = { color: t.textSecondary };
+
   const renderGallery = (g) => {
     const url = cloudShareLink(cfg, g.projectId, g.token);
     const decision = g.lastInfo
-      ? `${g.lastInfo.client || "Client"}: ${g.lastInfo.counts.pick} pick · ${g.lastInfo.counts.reject} reject${g.lastInfo.note ? ` — “${g.lastInfo.note}”` : ""}`
-      : "Awaiting client decision…";
-    return h("div", { key: g.projectId, style: S.share },
-      h("div", { style: S.row },
-        h("span", { style: { flex: 1, fontWeight: 600, wordBreak: "break-word" } }, g.title),
-        h(Badge, null, g.kind === "public" ? "Public" : "Proofing")),
-      h("div", { style: { fontSize: "10px", color: "var(--color-text-secondary)" } }, `${g.count} photo${g.count === 1 ? "" : "s"}`),
-      url
-        ? h(React.Fragment, null,
-            h("div", { style: S.shareUrl, title: url }, url),
-            h("div", { style: S.row },
-              h(Button, { variant: "primary", size: "sm", onClick: () => openUrl(url) }, "Open"),
-              h(Button, { size: "sm", onClick: () => copy(url) }, "Copy"),
-              h("span", { style: { flex: 1 } }),
-              h(Button, { variant: "ghost", size: "sm", onClick: () => st.unpublish(g.projectId) }, "Remove")))
-        : h("div", { style: { fontSize: "10px", color: "var(--color-warning, #d29922)" } }, "Add your Worker URL + key to get the link."),
-      g.kind === "proofing"
-        ? h("div", { style: { fontSize: "10px", color: "var(--color-text-secondary)" } }, decision)
-        : null);
+      ? `${g.lastInfo.client || "Client"}: ${decisionSummary(g.lastInfo.counts)}${g.lastInfo.note ? ` — “${g.lastInfo.note}”` : ""}`
+      : canApplyDecisions(api, g) ? "Awaiting client decision…" : "Client decisions can't be applied to this older gallery";
+    return h(Card, { key: g.projectId },
+      h(Stack, { gap: 6 },
+        h(Row, { gap: 6 },
+          h("span", { style: { flex: 1, fontWeight: 600, wordBreak: "break-word" } }, g.title),
+          h(Badge, null, g.kind === "public" ? "Public" : "Proofing")),
+        g.count > 0 ? h("div", { style: secondary }, photoCount(g.count)) : null,
+        url
+          ? h(React.Fragment, null,
+              h("div", { style: linkStyle }, displayLink(url)),
+              h(Row, { gap: 6, wrap: true },
+                h(Button, { variant: "primary", size: "sm", onClick: () => openUrl(url) }, "Open"),
+                h(Button, { size: "sm", onClick: () => copy(url), title: g.token ? "Copy the client's link, with their access token" : "Copy the gallery's link" }, "Copy"),
+                h("span", { style: { marginLeft: "auto" } },
+                  h(Button, {
+                    variant: "ghost", size: "sm", onClick: () => st.unpublish(g),
+                    title: "Delete this gallery from the web: its link stops working",
+                  }, "Remove"))))
+          : h("div", { style: { color: warningColour(t) } }, "Add your Worker URL + key to get the link."),
+        g.kind === "proofing" ? h("div", { style: secondary }, decision) : null));
   };
 
   return (
-    <div style={S.wrap}>
-      {/* Status */}
-      <div style={S.sec}>
-        <div style={S.secHead}>
-          <span style={{ flex: 1 }}>Status</span>
-          <Button variant="ghost" size="sm" onClick={openSetup}>Set up</Button>
-        </div>
-        <div style={S.row}>
-          <span style={S.dot(connColor(conn.state))} />
-          <span style={{ flex: 1, color: "var(--color-text-secondary)" }}>
-            {conn.ok ? "Ready to publish" : conn.message}
-          </span>
-        </div>
-        {conn.state === "unconfigured" && (
-          <div style={{ color: "var(--color-warning, #d29922)", fontSize: "10px" }}>
-            Deploy the Worker once (<code>npm run deploy-worker</code>), then paste its URL + key under <b>Set up</b>.
-          </div>
-        )}
-        {!conn.ok && conn.state !== "unconfigured" && conn.state !== "checking" && (
-          <div style={{ color: "#f0506e", fontSize: "10px" }}>
-            {conn.message} — check the URL + key under <b>Set up</b>.
-          </div>
-        )}
-      </div>
+    <div className={TEXT_SM} style={{ color: t.textPrimary }}>
+      <Panel title="Status">
+        <Row gap={6}>
+          <span style={dot(connColor(conn.state, t))} />
+          <span style={{ flex: 1, ...secondary }}>{conn.ok ? "Ready to publish" : conn.message}</span>
+          <Button variant="ghost" size="sm" onClick={openSetup} title={setupTitle(conn.state)}>Set up</Button>
+        </Row>
+      </Panel>
 
-      {/* New gallery */}
-      <div style={S.sec}>
-        <div style={S.secHead}>New gallery</div>
-        <SegmentedControl
-          value={mode}
-          onChange={setMode}
-          size="sm"
-          options={[
-            { value: "proofing", label: "Proofing", title: "Client picks/rejects come back to you" },
-            { value: "public", label: "Public", title: "A public portfolio gallery (no client review)" },
-          ]}
-        />
-        <TextInput placeholder="Gallery title" value={title} onChange={setTitle} />
-        {mode === "proofing" && (
-          <React.Fragment>
-            <TextInput placeholder="Client name" value={clientName} onChange={setClientName} />
-            <TextInput placeholder="Client email (optional)" value={clientEmail} onChange={setClientEmail} />
-          </React.Fragment>
-        )}
-        <div style={{ color: "var(--color-text-secondary)" }}>
-          Source: <b>{sourceLabel}</b>
-          {s.source !== "selected" && <React.Fragment> in <b>{folderLabel(curFolder)}</b></React.Fragment>}
-          {" "}— {count} photo{count === 1 ? "" : "s"}
-          {s.source === "selected" ? ` (${selectedIds.size} selected)` : ""}
-        </div>
-        {mode === "public" && (
-          <div style={{ fontSize: "10px", color: "var(--color-text-muted)" }}>
-            Rendered at your export resolution/quality (Preferences ▸ Export).
-          </div>
-        )}
-        <Button
-          variant="primary"
-          full
-          disabled={busy || !cloudOk || !count}
-          onClick={() => st.publish({ kind: mode, title: title || "Untitled gallery", client: { name: clientName, email: clientEmail } })}
-        >
-          {busy ? (progress ? `Uploading ${progress.done}/${progress.total}…` : "Working…") : `Publish ${mode === "public" ? "portfolio" : "proofing"} · ${count} photo${count === 1 ? "" : "s"}`}
-        </Button>
-        {busy && progress && <ProgressBar value={progress.total ? progress.done / progress.total : 0} />}
-      </div>
-
-      {/* Your galleries */}
-      {galleries.length > 0 && (
-        <div style={S.sec}>
-          <div style={S.secHead}>Your galleries</div>
-          {groups.map((folder) => (
-            <React.Fragment key={folder}>
-              <div style={S.folderHead}>{folder}</div>
-              {byFolder.get(folder).map(renderGallery)}
+      <Panel title="New gallery">
+        <Stack gap={8}>
+          <SegmentedControl
+            value={mode}
+            onChange={(v) => st.setDraft({ mode: v })}
+            options={[
+              { value: "proofing", label: "Proofing", title: "Client picks/rejects come back to you" },
+              { value: "public", label: "Public", title: "A public portfolio gallery (no client review), rendered at your export resolution and quality (Preferences ▸ Export)" },
+            ]}
+          />
+          <TextInput key={`title-${formKey}`} placeholder="Gallery title" value={draft.title} onChange={(v) => st.setDraft({ title: v })} />
+          {mode === "proofing" && (
+            <React.Fragment>
+              <TextInput key={`client-${formKey}`} placeholder="Client name" value={draft.clientName} onChange={(v) => st.setDraft({ clientName: v })} />
+              <TextInput key={`email-${formKey}`} placeholder="Client email (optional)" value={draft.clientEmail} onChange={(v) => st.setDraft({ clientEmail: v })} />
             </React.Fragment>
-          ))}
-        </div>
+          )}
+          <div style={secondary}>
+            Source: <b>{sourceLabel}</b>
+            {s.source !== "selected" && <React.Fragment> in <b>{folderLabel(curFolder)}</b></React.Fragment>}
+            {` — ${photoCount(count)}`}
+          </div>
+          <Button variant="primary" full disabled={busy || !conn.ok || !count} onClick={() => st.publish()}>
+            {busy ? busyLabel(progress, cancelling) : `Publish ${mode === "public" ? "portfolio" : "proofing"} · ${photoCount(count)}`}
+          </Button>
+          {busy && (
+            <Row gap={6}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <ProgressBar
+                  label={busyLabel(progress, cancelling)}
+                  indeterminate={cancelling || !progress || progress.done === 0}
+                  value={progress && progress.total ? progress.done / progress.total : 0}
+                />
+              </div>
+              <Button size="sm" disabled={cancelling} onClick={() => st.cancel()} title="Stop the publish once the photo in hand is done; anything already uploaded is taken down">Cancel</Button>
+            </Row>
+          )}
+        </Stack>
+      </Panel>
+
+      {galleries.length > 0 && (
+        <Panel title="Your galleries">
+          <Stack gap={8}>
+            {groups.map((folder) => (
+              <React.Fragment key={folder}>
+                <div style={{ color: t.textMuted, marginTop: "2px" }}>{folder}</div>
+                {byFolder.get(folder).map(renderGallery)}
+              </React.Fragment>
+            ))}
+          </Stack>
+        </Panel>
       )}
 
-      {/* Client decisions */}
-      <div style={S.sec}>
-        <div style={S.secHead}>Client decisions</div>
-        <div style={S.row}>
-          <Button size="sm" disabled={!cloudOk} onClick={() => st.checkNow()}>Check now</Button>
-          <span style={{ flex: 1, color: "var(--color-text-secondary)", fontSize: "10px" }}>Auto-checks every gallery for replies</span>
-        </div>
-        {lastApplied && (
-          <div style={{ color: "var(--color-text-secondary)" }}>
-            Last: {lastApplied.client || "client"} → “{lastApplied.title}”
-            {lastApplied.note ? <div style={{ fontStyle: "italic", marginTop: "3px" }}>“{lastApplied.note}”</div> : null}
-          </div>
-        )}
-      </div>
+      <Panel title="Client decisions">
+        <Stack gap={8}>
+          <Row gap={6}>
+            <Button size="sm" disabled={!cloudOk} onClick={() => st.checkNow()} title="Every gallery is also checked for client replies automatically">Check now</Button>
+          </Row>
+          {lastApplied && (
+            <div style={secondary}>
+              Last: {lastApplied.client || "client"} → “{lastApplied.title}”
+              {lastApplied.note ? <div style={{ fontStyle: "italic", marginTop: "3px" }}>“{lastApplied.note}”</div> : null}
+            </div>
+          )}
+        </Stack>
+      </Panel>
 
-      <div style={S.status}>{status}</div>
+      <p
+        role="status"
+        aria-live="polite"
+        style={status
+          ? { margin: 0, padding: "12px", lineHeight: 1.4, color: statusTone === "error" ? dangerColour(t) : t.textSecondary }
+          : { margin: 0 }}
+      >
+        {status}
+      </p>
     </div>
   );
 }
@@ -356,9 +411,10 @@ function withBoundary(Comp, label) {
     static getDerivedStateFromError(err) { return { err }; }
     render() {
       if (!this.state.err) return React.createElement(Comp, this.props);
-      return React.createElement("div", { style: { padding: "10px", fontSize: "11px", color: "var(--color-text-primary)" } },
-        React.createElement("div", { style: { color: "#f0506e", marginBottom: "6px" } }, `Web Tools ${label} error — please report this:`),
-        React.createElement("pre", { style: { whiteSpace: "pre-wrap", fontSize: "10px", color: "var(--color-text-secondary)" } },
+      const t = api.ui.tokens;
+      return React.createElement("div", { className: TEXT_SM, style: { padding: "12px", color: t.textPrimary } },
+        React.createElement("div", { style: { color: dangerColour(t), marginBottom: "6px" } }, `Web Tools ${label} error — please report this:`),
+        React.createElement("pre", { style: { whiteSpace: "pre-wrap", color: t.textSecondary } },
           String((this.state.err && this.state.err.message) || this.state.err)));
     }
   };
@@ -387,10 +443,18 @@ export function activate(_api) {
     component: withBoundary(makeSetupWizard({ React, store, api }), "settings"),
   });
 
-  ensureCloudPoller();
+  stopKeyWatch = watchWriteKey(api);
+  const activeApi = api;
+  loadWriteKey(api)
+    .catch(() => {})
+    .then(() => { if (api === activeApi) ensureCloudPoller(); });
 }
 
 export function deactivate() {
   if (stopCloud) { stopCloud(); stopCloud = null; }
+  if (stopKeyWatch) { stopKeyWatch(); stopKeyWatch = null; }
+  stopConnectionMonitor();
+  if (store) store.getState().cancel();
+  forgetWriteKey();
   api = null; React = null; store = null;
 }

@@ -81,7 +81,9 @@ var src_default = {
     if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
     const url = new URL(req.url);
     const p = url.pathname.split("/").filter(Boolean);
-    if (p[0] === "health") return json({ ok: true });
+    if (p[0] === "health") {
+      return json(req.headers.has("Authorization") ? { ok: true, auth: !!writeOk(req, env) } : { ok: true });
+    }
     if (req.method === "PUT" && p[0] === "project" && p[1]) {
       if (!writeOk(req, env)) return json({ error: "unauthorized" }, 401);
       let body;
@@ -151,7 +153,7 @@ var src_default = {
     if (req.method === "GET" && p[0] === "decision" && p[1]) {
       if (!writeOk(req, env)) return json({ error: "unauthorized" }, 401);
       const raw = await env.DECISIONS.get(`decision:${p[1]}`);
-      if (!raw) return json({ error: "no decision yet" }, 404);
+      if (!raw) return new Response(null, { status: 204, headers: CORS });
       return new Response(raw, { headers: { "Content-Type": "application/json", ...CORS } });
     }
     if (req.method === "DELETE" && p[0] === "g" && p[1]) {

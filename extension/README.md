@@ -10,10 +10,19 @@ email the moment they're done.
 
 ## Setup
 
-Galleries live on **your own Cloudflare Worker** (free, no credit card). Deploy it
-once — `npm run deploy-worker` in the Web Tools folder, or the manual dashboard
-steps in the repo README — then in **Preferences → Web Tools** paste the **Worker
-URL** and **Write key**. The status dot turns green and you're ready.
+Galleries live on **your own Cloudflare Worker** (free, no credit card). The
+Worker isn't part of the installed extension: deploy it once from the
+[Web Tools repository](https://github.com/anthonyreimche/Web-Tools) — clone it,
+then `npm install` and `npm run deploy-worker`, or follow the dashboard steps in
+its README. Then in **Preferences ▸ Web Tools** paste the **Worker URL** and
+**Write key**. The status dot turns green and you're ready.
+
+Safelight reaches Workers on `https://*.workers.dev`. A Worker on your own domain
+also needs the `SAFELIGHT_GALLERY_ORIGINS` environment variable (see the
+repository README).
+
+The panel appears in the Library's right column. If you saved a Library layout
+before installing, turn it on under **View ▸ Web Tools**.
 
 ## Using it
 
@@ -21,20 +30,27 @@ URL** and **Write key**. The status dot turns green and you're ready.
 2. **Web Tools** panel → **Proofing** or **Public** → title (+ client) → **Publish**.
    A gallery covers the folder you're viewing, so each maps to one shoot.
 3. Each gallery appears under **Your galleries** (grouped by folder) with its link —
-   **Open** to preview, **Copy** to send, **Remove** to take it offline. Several can
-   be live at once, so keep editing other folders while a client reviews.
+   **Open** to preview, **Copy** to send, **Remove** to delete it from your Worker
+   after you confirm. Several can be live at once, so keep editing other folders
+   while a client reviews.
 4. Client picks/rejects and submits; the flags update in your Library automatically,
    per gallery, whenever they finish.
 
 **Public** galleries are rendered at your Export resolution/quality (Preferences ▸
-Export); **proofing** galleries use the fast catalogue preview.
+Export); **proofing** galleries use the fast catalogue preview unless **Proofing
+images** asks for a render. **Cancel** stops a publish under way
+before anything more is uploaded; a render under way finishes first.
 
-## Settings (Preferences → Web Tools)
+## Settings (Preferences ▸ Web Tools)
 
-- **Worker URL / Write key** — from your deployed Worker.
+- **Worker URL / Write key** — from your deployed Worker. The key is kept in your
+  system keychain.
 - **Which photos** — your picks, the current selection, or all non-rejected.
 - **Your name / studio** — shown on public galleries.
-- **Image size / quality** — the proofing image size, and the cap for a public
-  gallery when Export is set to "Original".
+- **Proofing images** — the catalogue preview (fast, the default), or a render at
+  the Image size.
+- **Image size (px)** — the long edge of rendered proofing images (768–4096), and
+  the cap for a public gallery when Export is set to "Original".
+- **Quality** — the JPEG quality of proofing images (0.5–0.97).
 
-MIT licensed. Requires a deployed Cloudflare Worker (included in the repo).
+MIT licensed. Requires a deployed Cloudflare Worker (in the repository).
