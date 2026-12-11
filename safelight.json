@@ -1,8 +1,8 @@
 {
   "id": "web-tools",
   "name": "Web Tools",
-  "version": "0.2.2",
-  "minAppVersion": "3.2.5",
+  "version": "0.2.3",
+  "minAppVersion": "3.2.11",
   "description": "Publish client proofing galleries to the web and pull the client's picks/rejects back into Safelight. Companion to the Safelight Web Tools service.",
   "author": "Anthony",
   "main": "extension/dist/index.js",

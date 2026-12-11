@@ -16,7 +16,6 @@ function h(...a) { return React.createElement(...a); }
 // with the rest of the interface; an inline size would stay at 11px.
 const TEXT_SM = "text-[11px]";
 
-const dot = (color) => ({ width: "7px", height: "7px", borderRadius: "50%", flex: "0 0 auto", background: color });
 
 const blurOnEnter = (e) => { if (e.key === "Enter") e.currentTarget.blur(); };
 
@@ -25,7 +24,7 @@ export function makeSetupWizard(ctx) {
   api = ctx.api;
 
   return function SetupWizard() {
-    const { Field, TextInput, Select, NumberInput, Stack, Row, tokens } = api.ui;
+    const { Field, TextInput, Select, NumberInput, Stack, Row, ColourMark, tokens } = api.ui;
     const { useState, useEffect } = React;
     const [, force] = useState(0);
     useEffect(() => api.settings.onChange(() => force((t) => t + 1)), []);
@@ -59,7 +58,7 @@ export function makeSetupWizard(ctx) {
       h(Stack, { gap: 16 },
         h(Field, null,
           h(Row, { gap: 8 },
-            h("span", { style: dot(connColor(conn.state, tokens)) }),
+            h(ColourMark, { colour: connColor(conn.state, tokens), filled: conn.state === "ok" }),
             h("span", null, conn.message))),
 
         h(Field, { label: "Worker URL" },

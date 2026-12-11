@@ -107,7 +107,7 @@ function fakeSecrets() {
 function fakeApi(settings = {}, { photos = [], selectedIds = new Set(), activeFolder = null, renderPhotos, confirmAnswer = true, olderCore = false } = {}) {
   const React = fakeReact();
   const kitNames = ["Button", "TextInput", "SegmentedControl", "ProgressBar", "Badge", "Field", "Select",
-    "NumberInput", "Section", "Card", "Stack", "Row"];
+    "NumberInput", "Section", "Card", "Stack", "Row", "ColourMark"];
   const ui = {
     tokens: {
       textPrimary: "var(--color-text-primary)", textSecondary: "var(--color-text-secondary)", textMuted: "var(--color-text-muted)",
@@ -227,6 +227,23 @@ test("connection dot colours are the kit's tokens, the semantic ones where core 
   const older = fakeApi({}, { olderCore: true }).api.ui.tokens;
   assert.equal(connColor("checking", older), "var(--color-label-yellow)");
   assert.equal(connColor("bad-key", older), "var(--color-label-red)");
+});
+
+test("the connection is marked with the kit's ColourMark, a ring filled once it is ready (#369)", async () => {
+  await withExtension(ready, async ({ React, registered }) => {
+    const panel = await settle(React, registered.panel);
+    const [mark] = find(panel, (n) => n.type === "ColourMark");
+    assert.equal(mark.props.colour, "var(--color-label-green)");
+    assert.equal(mark.props.filled, true);
+    React.remount();
+    const prefs = await settle(React, registered.settings);
+    assert.equal(find(prefs, (n) => n.type === "ColourMark").length, 1);
+  });
+  await withExtension({}, async ({ React, registered }) => {
+    const [mark] = find(await settle(React, registered.panel), (n) => n.type === "ColourMark");
+    assert.equal(mark.props.colour, "var(--color-text-secondary)");
+    assert.equal(mark.props.filled, false);
+  });
 });
 
 test("an error in the status line takes the danger token, and the label red on a core without it", async () => {

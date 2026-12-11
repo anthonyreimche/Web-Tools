@@ -763,7 +763,6 @@ function h(...a) {
   return React.createElement(...a);
 }
 var TEXT_SM = "text-[11px]";
-var dot = (color) => ({ width: "7px", height: "7px", borderRadius: "50%", flex: "0 0 auto", background: color });
 var blurOnEnter = (e) => {
   if (e.key === "Enter") e.currentTarget.blur();
 };
@@ -771,7 +770,7 @@ function makeSetupWizard(ctx) {
   React = ctx.React;
   api = ctx.api;
   return function SetupWizard() {
-    const { Field, TextInput, Select, NumberInput, Stack, Row, tokens } = api.ui;
+    const { Field, TextInput, Select, NumberInput, Stack, Row, ColourMark, tokens } = api.ui;
     const { useState, useEffect } = React;
     const [, force] = useState(0);
     useEffect(() => api.settings.onChange(() => force((t) => t + 1)), []);
@@ -807,7 +806,7 @@ function makeSetupWizard(ctx) {
           h(
             Row,
             { gap: 8 },
-            h("span", { style: dot(connColor(conn.state, tokens)) }),
+            h(ColourMark, { colour: connColor(conn.state, tokens), filled: conn.state === "ok" }),
             h("span", null, conn.message)
           )
         ),
@@ -1110,7 +1109,6 @@ function makeStore() {
   }));
 }
 var TEXT_SM2 = "text-[11px]";
-var dot2 = (color) => ({ width: "7px", height: "7px", borderRadius: "50%", background: color, flex: "0 0 auto" });
 function busyLabel(progress, cancelling) {
   if (cancelling) return "Cancelling\u2026";
   if (!progress) return "Preparing\u2026";
@@ -1123,7 +1121,7 @@ function setupTitle(state) {
   return "Check the Worker URL and write key in Preferences \u25B8 Web Tools";
 }
 function WebToolsPanel() {
-  const { Button, TextInput, SegmentedControl, ProgressBar, Badge, Card, Stack, Row, tokens: t } = api2.ui;
+  const { Button, TextInput, SegmentedControl, ProgressBar, Badge, Card, Stack, Row, ColourMark, tokens: t } = api2.ui;
   const { Panel } = api2.components;
   const { useState, useEffect } = React2;
   cat()((s2) => s2.selectedIds);
@@ -1224,7 +1222,7 @@ function WebToolsPanel() {
       )
     );
   };
-  return /* @__PURE__ */ h2("div", { className: TEXT_SM2, style: { color: t.textPrimary } }, /* @__PURE__ */ h2(Panel, { title: "Status" }, /* @__PURE__ */ h2(Row, { gap: 6 }, /* @__PURE__ */ h2("span", { style: dot2(connColor(conn.state, t)) }), /* @__PURE__ */ h2("span", { style: { flex: 1, ...secondary } }, conn.ok ? "Ready to publish" : conn.message), /* @__PURE__ */ h2(Button, { variant: "ghost", size: "sm", onClick: openSetup, title: setupTitle(conn.state) }, "Set up"))), /* @__PURE__ */ h2(Panel, { title: "New gallery" }, /* @__PURE__ */ h2(Stack, { gap: 8 }, /* @__PURE__ */ h2(
+  return /* @__PURE__ */ h2("div", { className: TEXT_SM2, style: { color: t.textPrimary } }, /* @__PURE__ */ h2(Panel, { title: "Status" }, /* @__PURE__ */ h2(Row, { gap: 6 }, /* @__PURE__ */ h2(ColourMark, { colour: connColor(conn.state, t), filled: conn.state === "ok" }), /* @__PURE__ */ h2("span", { style: { flex: 1, ...secondary } }, conn.ok ? "Ready to publish" : conn.message), /* @__PURE__ */ h2(Button, { variant: "ghost", size: "sm", onClick: openSetup, title: setupTitle(conn.state) }, "Set up"))), /* @__PURE__ */ h2(Panel, { title: "New gallery" }, /* @__PURE__ */ h2(Stack, { gap: 8 }, /* @__PURE__ */ h2(
     SegmentedControl,
     {
       value: mode,

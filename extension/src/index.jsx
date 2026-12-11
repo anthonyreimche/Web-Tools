@@ -222,7 +222,6 @@ function makeStore() {
 // rest of the interface; an inline size would stay at 11px.
 const TEXT_SM = "text-[11px]";
 
-const dot = (color) => ({ width: "7px", height: "7px", borderRadius: "50%", background: color, flex: "0 0 auto" });
 
 function busyLabel(progress, cancelling) {
   if (cancelling) return "Cancelling…";
@@ -238,7 +237,7 @@ function setupTitle(state) {
 }
 
 function WebToolsPanel() {
-  const { Button, TextInput, SegmentedControl, ProgressBar, Badge, Card, Stack, Row, tokens: t } = api.ui;
+  const { Button, TextInput, SegmentedControl, ProgressBar, Badge, Card, Stack, Row, ColourMark, tokens: t } = api.ui;
   const { Panel } = api.components;
   const { useState, useEffect } = React;
   cat()((s) => s.selectedIds); // re-render when the selection changes
@@ -318,7 +317,7 @@ function WebToolsPanel() {
     <div className={TEXT_SM} style={{ color: t.textPrimary }}>
       <Panel title="Status">
         <Row gap={6}>
-          <span style={dot(connColor(conn.state, t))} />
+          <ColourMark colour={connColor(conn.state, t)} filled={conn.state === "ok"} />
           <span style={{ flex: 1, ...secondary }}>{conn.ok ? "Ready to publish" : conn.message}</span>
           <Button variant="ghost" size="sm" onClick={openSetup} title={setupTitle(conn.state)}>Set up</Button>
         </Row>
