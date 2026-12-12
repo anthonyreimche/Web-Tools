@@ -7,8 +7,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as cloud from "../src/cloud.js";
 import { loadWriteKey } from "../src/write-key.js";
+import { fakeI18n } from "./fake-i18n.js";
 
 const { checkCloudNow, listGalleries, publishToCloud } = cloud;
+/** The panel's text in English, as Safelight gives it. */
+const english = fakeI18n().i18n.t;
 
 globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
 globalThis.createImageBitmap = async () => ({ width: 4000, height: 3000, close() {} });
@@ -77,7 +80,7 @@ test("a failed render falls back to previews and says how many", async () => {
   assert.equal(result.fallback, 2);
   assert.equal(result.skipped, 0);
   assert.equal(manifests[0].photos.length, 2);
-  assert.equal(cloud.publishedStatus(result),
+  assert.equal(cloud.publishedStatus(result, english),
     'Published "Coast". 2 photos published at preview size; the full-resolution render failed.');
 });
 
@@ -91,7 +94,7 @@ test("a photo with no render and no preview is left out of the gallery and count
   assert.equal(result.fallback, 1);
   assert.equal(result.skipped, 1);
   assert.equal(listGalleries(api)[0].count, 2);
-  assert.equal(cloud.publishedStatus(result),
+  assert.equal(cloud.publishedStatus(result, english),
     'Published "Coast". 1 photo published at preview size; the full-resolution render failed. ' +
       "1 photo skipped; it had no image to publish.");
 });
@@ -261,8 +264,8 @@ test("a cancelled publish stops, takes down what it uploaded and keeps no galler
 });
 
 test("decision counts are pluralised and always name the unset ones", () => {
-  assert.equal(cloud.decisionSummary({ pick: 1, reject: 0, none: 1 }), "1 pick, 0 rejects, 1 unset");
-  assert.equal(cloud.decisionSummary({ pick: 2, reject: 1, none: 0 }), "2 picks, 1 reject, 0 unset");
+  assert.equal(cloud.decisionSummary({ pick: 1, reject: 0, none: 1 }, english), "1 pick, 0 rejects, 1 unset");
+  assert.equal(cloud.decisionSummary({ pick: 2, reject: 1, none: 0 }, english), "2 picks, 1 reject, 0 unset");
 });
 
 test("a gallery from before folder scoping is listed under All Photos, and the old keys go", async () => {

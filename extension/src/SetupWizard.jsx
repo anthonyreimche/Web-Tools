@@ -26,8 +26,9 @@ export function makeSetupWizard(ctx) {
   return function SetupWizard() {
     const { Field, TextInput, Select, NumberInput, Stack, Row, ColourMark, tokens } = api.ui;
     const { useState, useEffect } = React;
+    const t = api.i18n.useT();
     const [, force] = useState(0);
-    useEffect(() => api.settings.onChange(() => force((t) => t + 1)), []);
+    useEffect(() => api.settings.onChange(() => force((n) => n + 1)), []);
     const conn = useConnection(React, api);
     const prefs = readPrefs(api);
 
@@ -59,53 +60,53 @@ export function makeSetupWizard(ctx) {
         h(Field, null,
           h(Row, { gap: 8 },
             h(ColourMark, { colour: connColor(conn.state, tokens), filled: conn.state === "ok" }),
-            h("span", null, conn.message))),
+            h("span", null, t(conn.message, conn.values)))),
 
-        h(Field, { label: "Worker URL" },
+        h(Field, { label: t("Worker URL") },
           h(TextInput, {
             placeholder: "https://swt-worker.you.workers.dev", value: workerUrl, onChange: commitWorkerUrl,
-            title: "The URL printed when you deployed the gallery Worker (see the Web Tools README). Safelight reaches workers.dev URLs; a custom domain also needs the SAFELIGHT_GALLERY_ORIGINS environment variable.",
+            title: t("The URL printed when you deployed the gallery Worker (see the Web Tools README). Safelight reaches workers.dev URLs; a custom domain also needs the SAFELIGHT_GALLERY_ORIGINS environment variable."),
           })),
 
-        h(Field, { label: "Write key" },
+        h(Field, { label: t("Write key") },
           h(TextInput, {
-            type: "password", placeholder: "your WRITE_KEY", value: writeKey,
-            title: "The write key printed when you deployed the Worker. It is kept in your system keychain.",
+            type: "password", placeholder: t("your WRITE_KEY"), value: writeKey,
+            title: t("The write key printed when you deployed the Worker. It is kept in your system keychain."),
             onChange: (v) => { setWriteKey(v); saveWriteKey(api, v); },
           })),
 
-        h(Field, { label: "Which photos to publish" },
+        h(Field, { label: t("Which photos to publish") },
           h(Select, {
             value: prefs.source, onChange: (v) => api.settings.set("source", v),
             options: [
-              { value: "picks", label: "My picks (flagged)" },
-              { value: "selected", label: "Selected photos" },
-              { value: "all", label: "All (except rejects)" },
+              { value: "picks", label: t("My picks (flagged)") },
+              { value: "selected", label: t("Selected photos") },
+              { value: "all", label: t("All (except rejects)") },
             ],
           })),
-        h(Field, { label: "Your name / studio" },
-          h(TextInput, { value: prefs.photographer, placeholder: "Shown on public galleries", onChange: (v) => api.settings.set("photographer", v) })),
-        h(Field, { label: "Proofing images" },
+        h(Field, { label: t("Your name / studio") },
+          h(TextInput, { value: prefs.photographer, placeholder: t("Shown on public galleries"), onChange: (v) => api.settings.set("photographer", v) })),
+        h(Field, { label: t("Proofing images") },
           h(Select, {
             value: prefs.proofingImages, onChange: (v) => api.settings.set("proofingImages", v),
-            title: "The catalogue preview publishes at once. A render takes each photo through the develop pipeline at the Image size below, which takes longer.",
+            title: t("The catalogue preview publishes at once. A render takes each photo through the develop pipeline at the Image size below, which takes longer."),
             options: [
-              { value: "preview", label: "Catalogue preview (fast)" },
-              { value: "render", label: "Rendered at Image size" },
+              { value: "preview", label: t("Catalogue preview (fast)") },
+              { value: "render", label: t("Rendered at Image size") },
             ],
           })),
-        h(Field, { label: "Image size (px)" },
+        h(Field, { label: t("Image size (px)") },
           h(NumberInput, {
             min: WEB_EDGE.min, max: WEB_EDGE.max, step: WEB_EDGE.step, value: webEdge, width: "90px",
-            "aria-label": "Image size in pixels",
-            title: "Long edge of rendered proofing images, and of public images while Export is set to Original",
+            "aria-label": t("Image size in pixels"),
+            title: t("Long edge of rendered proofing images, and of public images while Export is set to Original"),
             onChange: setWebEdge, onBlur: commitWebEdge, onKeyDown: blurOnEnter,
           })),
-        h(Field, { label: "Quality" },
+        h(Field, { label: t("Quality") },
           h(NumberInput, {
             min: QUALITY.min, max: QUALITY.max, step: QUALITY.step, value: quality, width: "80px",
-            "aria-label": "JPEG quality",
-            title: "JPEG quality of proofing images, from 0.5 to 0.97",
+            "aria-label": t("JPEG quality"),
+            title: t("JPEG quality of proofing images, from 0.5 to 0.97"),
             onChange: setQuality, onBlur: commitQuality, onKeyDown: blurOnEnter,
           }))));
   };

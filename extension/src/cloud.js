@@ -15,6 +15,17 @@ import { newProjectId, newProjectToken, newPhotoId, makeProject, validateDecisio
 import { encodeJpeg } from "./images.js";
 import { currentWriteKey, onWriteKeyChange } from "./write-key.js";
 
+/** An error the panel shows in the person's language. `text` is the English,
+ *  a key of locales/<code>.json, and `values` fill its {placeholders};
+ *  `message` is the English with them filled. */
+export class ShownError extends Error {
+  constructor(text, values) {
+    super(values ? text.replace(/\{(\w+)\}/g, (token, name) => (name in values ? String(values[name]) : token)) : text);
+    this.text = text;
+    this.values = values;
+  }
+}
+
 export function cloudConfig(api) {
   // Normalize at read-time so a URL pasted without a scheme (e.g. straight from
   // the Cloudflare dashboard, "swt-worker.you.workers.dev") still resolves to the
@@ -65,18 +76,21 @@ async function probe(url, init) {
 }
 
 function unreachable(blocked) {
-  return {
-    state: "unreachable", ok: false, blocked,
-    message: blocked ? "Can't reach it; only workers.dev URLs are allowed by default" : "Can't reach the Worker URL",
-  };
-}
-
-function missingSetting(c) {
-  return !c.workerUrl && !c.writeKey ? "Worker URL + key" : !c.workerUrl ? "Worker URL" : "write key";
+  if (blocked) return { state: "unreachable", ok: false, blocked, message: "Can't reach it; only workers.dev URLs are allowed by default" };
+  return { state: "unreachable", ok: false, blocked, message: "Can't reach the Worker URL" };
 }
 
 function unconfigured(c) {
-  return { state: "unconfigured", ok: false, message: `Needs your ${missingSetting(c)}` };
+  if (!c.workerUrl && !c.writeKey) return { state: "unconfigured", ok: false, message: "Needs your Worker URL + key" };
+  if (!c.workerUrl) return { state: "unconfigured", ok: false, message: "Needs your Worker URL" };
+  return { state: "unconfigured", ok: false, message: "Needs your write key" };
+}
+
+/** What an action that needs the Worker URL and key rejects with, naming what is missing. */
+function notConfigured(c) {
+  if (!c.workerUrl && !c.writeKey) return new ShownError("add your Worker URL + key in Preferences ▸ Web Tools");
+  if (!c.workerUrl) return new ShownError("add your Worker URL in Preferences ▸ Web Tools");
+  return new ShownError("add your write key in Preferences ▸ Web Tools");
 }
 
 /**
@@ -86,7 +100,9 @@ function unconfigured(c) {
  * deployed before 0.2.2 leaves `auth` out; for it the key is tried on
  * GET /decision/<probe> (404 = accepted, 401 = rejected), which costs a 404
  * line in the console.
- * Never throws; always resolves to a {state, ok, message} object.
+ * Never throws; always resolves to a {state, ok, message, values?} object:
+ * `message` is the English, a key of locales/<code>.json, with `values` for
+ * its placeholders.
  */
 export async function checkConnection(api, { signal } = {}) {
   const c = cloudConfig(api);
@@ -94,7 +110,7 @@ export async function checkConnection(api, { signal } = {}) {
   const headers = { Authorization: `Bearer ${c.writeKey}` };
   const h = await probe(`${c.workerUrl}/health`, { headers, signal });
   if (!h.response) return unreachable(h.blocked);
-  if (!h.response.ok) return { state: "unreachable", ok: false, message: `Worker returned ${h.response.status}` };
+  if (!h.response.ok) return { state: "unreachable", ok: false, message: "Worker returned {status}", values: { status: h.response.status } };
   const health = await h.response.json().catch(() => null);
   if (!health || health.ok !== true) {
     return { state: "bad-worker", ok: false, message: "That URL isn't a Web Tools Worker" };
@@ -301,7 +317,7 @@ export function displayLink(url) {
 /** What a publish rejects with when a request never reached the Worker
  *  (offline, stopped, or blocked by the app); the browser only says
  *  "Failed to fetch". */
-export class WorkerUnreachableError extends Error {
+export class WorkerUnreachableError extends ShownError {
   constructor() { super("couldn't reach the Worker"); this.name = "WorkerUnreachableError"; }
 }
 
@@ -317,7 +333,7 @@ async function send(url, init) {
 async function putImage(cfg, projectId, photoId, blob, thumb) {
   const url = `${cfg.workerUrl}/img/${projectId}/${photoId}${thumb ? "?v=thumb" : ""}`;
   const res = await send(url, { method: "PUT", headers: { Authorization: `Bearer ${cfg.writeKey}`, "Content-Type": "image/jpeg" }, body: blob });
-  if (!res.ok) throw new Error(`image upload failed (${res.status})`);
+  if (!res.ok) throw new ShownError("image upload failed ({status})", { status: res.status });
 }
 
 // ── Gallery list (multiple live galleries) ────────────────────────────────────
@@ -370,8 +386,8 @@ async function takeDown(cfg, projectId) {
   const res = await send(`${cfg.workerUrl}/g/${projectId}`, {
     method: "DELETE", headers: { Authorization: `Bearer ${cfg.writeKey}` },
   });
-  if (res.status === 401) throw new Error("the Worker rejected the write key");
-  if (!res.ok) throw new Error(`the Worker returned ${res.status}`);
+  if (res.status === 401) throw new ShownError("the Worker rejected the write key");
+  if (!res.ok) throw new ShownError("the Worker returned {status}", { status: res.status });
 }
 
 /** Take a gallery offline (DELETE on the Worker), then stop tracking it. The
@@ -379,7 +395,7 @@ async function takeDown(cfg, projectId) {
  *  to remove the gallery. */
 export async function unpublishGallery(api, projectId) {
   const cfg = cloudConfig(api);
-  if (!cfg.workerUrl || !cfg.writeKey) throw new Error(`add your ${missingSetting(cfg)} in Preferences ▸ Web Tools`);
+  if (!cfg.workerUrl || !cfg.writeKey) throw notConfigured(cfg);
   await takeDown(cfg, projectId);
   removeGallery(api, projectId);
 }
@@ -547,14 +563,14 @@ export async function publishToCloud(api, {
   getBlob, onProgress, signal,
 }) {
   const cfg = cloudConfig(api);
-  if (!cfg.workerUrl || !cfg.writeKey) throw new Error("Set your Worker URL and key in Preferences ▸ Web Tools.");
+  if (!cfg.workerUrl || !cfg.writeKey) throw new ShownError("Set your Worker URL and key in Preferences ▸ Web Tools.");
 
   const projectId = newProjectId(kind);
   const token = kind === "proofing" ? newProjectToken() : "";
 
   const prepared = await prepareImages(api, { source, webEdge, quality, exportSettings, getBlob, onProgress, signal });
   const items = prepared.filter((it) => it.web);
-  if (!items.length) throw new Error("None of the photos had an image to publish.");
+  if (!items.length) throw new ShownError("None of the photos had an image to publish.");
 
   const manifestPhotos = [];
   let done = 0;
@@ -589,7 +605,7 @@ export async function publishToCloud(api, {
     method: "PUT", headers: { Authorization: `Bearer ${cfg.writeKey}`, "Content-Type": "application/json" },
     body: JSON.stringify({ project }),
   });
-  if (!res.ok) throw new Error(`manifest upload failed (${res.status})`);
+  if (!res.ok) throw new ShownError("manifest upload failed ({status})", { status: res.status });
 
   // 4) Persist: the photoId→catalogId apply-back cache, and the gallery record
   // (which both the panel list and the decision poller read).
@@ -606,22 +622,23 @@ export async function publishToCloud(api, {
   };
 }
 
-const counted = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-const photoCount = (n) => counted(n, "photo", "photos");
-
-/** A client decision's counts, as the gallery card and the status line show them. */
-export function decisionSummary(c) {
-  const pick = c.pick || 0, reject = c.reject || 0, none = c.none || 0;
-  return `${counted(pick, "pick", "picks")}, ${counted(reject, "reject", "rejects")}, ${none} unset`;
+/** A client decision's counts, as the gallery card and the status line show
+ *  them, in the language of `t` (api.i18n.t). */
+export function decisionSummary(c, t) {
+  return t("{picks}, {rejects}, {unset}", {
+    picks: t("{count} picks", { count: c.pick || 0 }),
+    rejects: t("{count} rejects", { count: c.reject || 0 }),
+    unset: t("{count} unset", { count: c.none || 0 }),
+  });
 }
 
 /** The panel's line on a finished publish, naming any photos that went out at
- *  preview size or were left out. */
-export function publishedStatus({ project, fallback, skipped }) {
-  let msg = `Published "${project.title}".`;
-  if (fallback) msg += ` ${photoCount(fallback)} published at preview size; the full-resolution render failed.`;
-  if (skipped) msg += ` ${photoCount(skipped)} skipped; ${skipped === 1 ? "it" : "they"} had no image to publish.`;
-  return msg;
+ *  preview size or were left out, in the language of `t` (api.i18n.t). */
+export function publishedStatus({ project, fallback, skipped }, t) {
+  const lines = [t('Published "{title}".', { title: project.title })];
+  if (fallback) lines.push(t("{count} photos published at preview size; the full-resolution render failed.", { count: fallback }));
+  if (skipped) lines.push(t("{count} photos skipped; they had no image to publish.", { count: skipped }));
+  return lines.join(" ");
 }
 
 async function fetchDecision(cfg, projectId) {

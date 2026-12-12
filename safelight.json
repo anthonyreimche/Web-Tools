@@ -1,7 +1,7 @@
 {
   "id": "web-tools",
   "name": "Web Tools",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "minAppVersion": "3.2.11",
   "description": "Publish client proofing galleries to the web and pull the client's picks/rejects back into Safelight. Companion to the Safelight Web Tools service.",
   "author": "Anthony",
@@ -9,5 +9,8 @@
   "categories": ["Export"],
   "keywords": ["gallery", "proofing", "publish", "client", "web"],
   "license": "MIT",
-  "repository": "anthonyreimche/Web-Tools"
+  "repository": "anthonyreimche/Web-Tools",
+  "languages": {
+    "available": ["en", "fr", "de", "zh-Hans", "zh-Hant"]
+  }
 }

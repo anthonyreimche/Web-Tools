@@ -1,0 +1,22 @@
+{
+  "{count} photos": {
+    "one": "{count} photo",
+    "other": "{count} photos"
+  },
+  "{count} picks": {
+    "one": "{count} pick",
+    "other": "{count} picks"
+  },
+  "{count} rejects": {
+    "one": "{count} reject",
+    "other": "{count} rejects"
+  },
+  "{count} photos published at preview size; the full-resolution render failed.": {
+    "one": "{count} photo published at preview size; the full-resolution render failed.",
+    "other": "{count} photos published at preview size; the full-resolution render failed."
+  },
+  "{count} photos skipped; they had no image to publish.": {
+    "one": "{count} photo skipped; it had no image to publish.",
+    "other": "{count} photos skipped; they had no image to publish."
+  }
+}

@@ -41,6 +41,10 @@ Export); **proofing** galleries use the fast catalogue preview unless **Proofing
 images** asks for a render. **Cancel** stops a publish under way
 before anything more is uploaded; a render under way finishes first.
 
+## Languages
+
+From 0.3.0, on Safelight 3.2.11 or newer, the panel and Preferences ▸ Web Tools follow Safelight's language: English, French, German, Simplified Chinese and Traditional Chinese. The translations are in `locales/`, keyed by the English text. The published gallery pages, the Worker and the CLI stay in English.
+
 ## Settings (Preferences ▸ Web Tools)
 
 - **Worker URL / Write key** — from your deployed Worker. The key is kept in your

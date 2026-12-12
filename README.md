@@ -140,6 +140,10 @@ A render can take a while; the panel shows which photo it is on, and **Cancel**
 stops the publish before anything more is uploaded and takes down anything
 already uploaded. A render under way finishes first.
 
+## Languages
+
+From 0.3.0, on Safelight 3.2.11 or newer, the panel and Preferences ▸ Web Tools follow Safelight's language: English, French, German, Simplified Chinese and Traditional Chinese. The translations are in `locales/`, keyed by the English text. The published gallery pages, the Worker and the CLI stay in English.
+
 ## Optional: email when a client decides
 
 Add these to the Worker (Option A: `cd worker && npx wrangler secret put NAME`;

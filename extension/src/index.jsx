@@ -19,7 +19,7 @@ import {
   publishToCloud, publishedStatus, publicRenderSettings, proofingRenderSettings, startCloudPoller, checkCloudNow,
   cloudReady, cloudConfig, cloudShareLink, displayLink, useConnection, connColor, listGalleries,
   unpublishGallery, decisionSummary, recheckConnection, connectionEpoch, stopConnectionMonitor, WorkerUnreachableError,
-  canApplyDecisions, dangerColour, warningColour,
+  canApplyDecisions, dangerColour, warningColour, ShownError,
 } from "./cloud.js";
 import { readPrefs } from "./prefs.js";
 import { loadWriteKey, watchWriteKey, forgetWriteKey } from "./write-key.js";
@@ -46,8 +46,6 @@ async function previewBlob(photo) {
   return null;
 }
 
-const photoCount = (n) => `${n} photo${n === 1 ? "" : "s"}`;
-
 // ── Folder scoping ────────────────────────────────────────────────────────────
 // Galleries are organized per folder: picks/all are scoped to the Library's
 // active folder so each gallery covers one shoot. Mirrors core's inFolder()
@@ -59,7 +57,12 @@ function projectName() {
   const s = api.stores.useProjectStore.getState();
   return s.name || (s.tree && s.tree.name) || "Project";
 }
-function folderLabel(f) { return f == null ? "All Photos" : f === "" ? projectName() : f; }
+// The name a gallery's folder is kept under: the English "All Photos" for no
+// folder, so galleries group the same whatever the language.
+const ALL_PHOTOS = "All Photos";
+function folderLabel(f) { return f == null ? ALL_PHOTOS : f === "" ? projectName() : f; }
+/** A kept folder name as the panel shows it. */
+function shownFolder(folder, t) { return !folder || folder === ALL_PHOTOS ? t("All Photos") : folder; }
 function showSubfolders() { try { return !!api.stores.useSettings.getState().showSubfolderPhotos; } catch { return false; } }
 function inActiveFolder(p, f) {
   if (f == null) return true; // "All Photos"
@@ -97,7 +100,20 @@ function ensureCloudPoller() {
   stopCloud = startCloudPoller(api, (info) => store.getState()._onApplied(info));
 }
 
-const errorMessage = (e) => (e && e.message ? e.message : String(e));
+const errorMessage = (e) => (e instanceof ShownError ? api.i18n.t(e.text, e.values) : e && e.message ? e.message : String(e));
+
+/** The status line on a client decision the poll applied. */
+function appliedStatus(info) {
+  const values = {
+    client: info.client || api.i18n.t("client"),
+    title: info.title,
+    summary: decisionSummary(info.counts, api.i18n.t),
+    count: info.unknown,
+  };
+  return info.unknown
+    ? api.i18n.t("Applied {client}'s decision to \"{title}\": {summary}, {count} unmatched.", values)
+    : api.i18n.t("Applied {client}'s decision to \"{title}\": {summary}.", values);
+}
 
 // ── Store ─────────────────────────────────────────────────────────────────────
 // The New gallery form lives here, not in the panel's state, so it survives the
@@ -140,26 +156,26 @@ function makeStore() {
       const { mode, title, clientName, clientEmail } = get().draft;
       const kind = mode === "public" ? "public" : "proofing";
       const photos = sourcePhotos();
-      if (!photos.length) { set({ status: "No photos match the selected source.", statusTone: "info" }); return; }
-      if (!cloudReady(api)) { set({ status: "Add your Worker URL and key in Preferences ▸ Web Tools.", statusTone: "info" }); return; }
+      if (!photos.length) { set({ status: api.i18n.t("No photos match the selected source."), statusTone: "info" }); return; }
+      if (!cloudReady(api)) { set({ status: api.i18n.t("Add your Worker URL and key in Preferences ▸ Web Tools."), statusTone: "info" }); return; }
 
       const controller = new AbortController();
       set({ busy: true, cancelling: false, status: "", statusTone: "info", progress: null, controller });
       try {
         const s = readPrefs(api);
         const published = await publishToCloud(api, {
-          kind, title: title || "Untitled gallery", client: { name: clientName, email: clientEmail },
+          kind, title: title || api.i18n.t("Untitled gallery"), client: { name: clientName, email: clientEmail },
           photographer: s.photographer, source: photos, webEdge: s.webEdge, quality: s.quality,
           exportSettings: buildExportSettings(kind, s), folder: folderLabel(activeFolder()),
           getBlob: previewBlob, signal: controller.signal,
           onProgress: (progress) => set({ progress }),
         });
         ensureCloudPoller();
-        set({ status: publishedStatus(published), statusTone: "info", draft: { ...get().draft, ...EMPTY_FORM }, formKey: get().formKey + 1 });
+        set({ status: publishedStatus(published, api.i18n.t), statusTone: "info", draft: { ...get().draft, ...EMPTY_FORM }, formKey: get().formKey + 1 });
       } catch (e) {
-        if (e && e.name === "AbortError") set({ status: "Publish cancelled.", statusTone: "info" });
+        if (e && e.name === "AbortError") set({ status: api.i18n.t("Publish cancelled."), statusTone: "info" });
         else {
-          get().failed("Publish failed: " + errorMessage(e), connectionEpoch(api));
+          get().failed(api.i18n.t("Publish failed: {error}", { error: errorMessage(e) }), connectionEpoch(api));
           if (e instanceof WorkerUnreachableError) recheckConnection(api).catch(() => {});
         }
       } finally {
@@ -176,37 +192,38 @@ function makeStore() {
 
     async unpublish(g) {
       const ok = await api.ui.confirmDialog({
-        title: "Take this gallery off the web?",
+        title: api.i18n.t("Take this gallery off the web?"),
         message: g.kind === "proofing" && canApplyDecisions(api, g)
-          ? `"${g.title}" will be deleted from your Worker. Its link stops working, and a client decision not yet applied is lost. This can't be undone.`
-          : `"${g.title}" will be deleted from your Worker. Its link stops working. This can't be undone.`,
-        confirmLabel: "Remove",
+          ? api.i18n.t('"{title}" will be deleted from your Worker. Its link stops working, and a client decision not yet applied is lost. This can\'t be undone.', { title: g.title })
+          : api.i18n.t('"{title}" will be deleted from your Worker. Its link stops working. This can\'t be undone.', { title: g.title }),
+        confirmLabel: api.i18n.t("Remove"),
         variant: "danger",
       });
       if (!ok) return;
       try {
         await unpublishGallery(api, g.projectId);
-        set({ status: "Gallery removed.", statusTone: "info" });
+        set({ status: api.i18n.t("Gallery removed."), statusTone: "info" });
       } catch (e) {
-        get().failed(`Couldn't remove "${g.title}": ${errorMessage(e)}.`, connectionEpoch(api));
+        get().failed(api.i18n.t('Couldn\'t remove "{title}": {error}.', { title: g.title, error: errorMessage(e) }), connectionEpoch(api));
         if (e instanceof WorkerUnreachableError) recheckConnection(api).catch(() => {});
       }
     },
 
     async checkNow() {
-      const checkFailed = (conn) => get().failed(`Couldn't check for client decisions. ${conn.message}.`, conn.epoch);
+      const checkFailed = (conn) =>
+        get().failed(api.i18n.t("Couldn't check for client decisions. {reason}.", { reason: api.i18n.t(conn.message, conn.values) }), conn.epoch);
       const conn = await recheckConnection(api, { asked: true });
       if (!conn.ok) { checkFailed(conn); return; }
       let applied = 0;
       const lost = await checkCloudNow(api, (info) => { applied++; get()._onApplied(info); });
       if (lost && !lost.ok) checkFailed(lost);
-      else if (!applied) set({ status: "No new client decisions yet.", statusTone: "info" });
+      else if (!applied) set({ status: api.i18n.t("No new client decisions yet."), statusTone: "info" });
     },
 
     _onApplied(info) {
       set({
         lastApplied: info,
-        status: `Applied ${info.client || "client"}'s decision to "${info.title}": ${decisionSummary(info.counts)}${info.unknown ? `, ${info.unknown} unmatched` : ""}.`,
+        status: appliedStatus(info),
         statusTone: "info",
       });
     },
@@ -223,23 +240,30 @@ function makeStore() {
 const TEXT_SM = "text-[11px]";
 
 
-function busyLabel(progress, cancelling) {
-  if (cancelling) return "Cancelling…";
-  if (!progress) return "Preparing…";
-  const n = Math.min(progress.done + 1, progress.total);
-  return progress.phase === "render" ? `Rendering ${n} of ${progress.total}…` : `Uploading ${n} of ${progress.total}…`;
+function busyLabel(progress, cancelling, tr) {
+  if (cancelling) return tr("Cancelling…");
+  if (!progress) return tr("Preparing…");
+  const values = { n: Math.min(progress.done + 1, progress.total), total: progress.total };
+  return progress.phase === "render" ? tr("Rendering {n} of {total}…", values) : tr("Uploading {n} of {total}…", values);
 }
 
-function setupTitle(state) {
-  if (state === "unconfigured") return "Deploy the gallery Worker once (see the Web Tools README), then paste its URL and key here.";
-  if (state === "ok" || state === "checking") return "The Worker URL, write key and gallery defaults, in Preferences ▸ Web Tools";
-  return "Check the Worker URL and write key in Preferences ▸ Web Tools";
+function setupTitle(state, tr) {
+  if (state === "unconfigured") return tr("Deploy the gallery Worker once (see the Web Tools README), then paste its URL and key here.");
+  if (state === "ok" || state === "checking") return tr("The Worker URL, write key and gallery defaults, in Preferences ▸ Web Tools");
+  return tr("Check the Worker URL and write key in Preferences ▸ Web Tools");
+}
+
+/** `text`, a translated message left with its {placeholders} unfilled, with
+ *  each placeholder replaced by the element `parts` gives for it. */
+function withParts(text, parts) {
+  return text.split(/\{(\w+)\}/).map((piece, i) => (i % 2 ? h(React.Fragment, { key: i }, parts[piece]) : piece));
 }
 
 function WebToolsPanel() {
   const { Button, TextInput, SegmentedControl, ProgressBar, Badge, Card, Stack, Row, ColourMark, tokens: t } = api.ui;
   const { Panel } = api.components;
   const { useState, useEffect } = React;
+  const tr = api.i18n.useT();
   cat()((s) => s.selectedIds); // re-render when the selection changes
   cat()((s) => s.photos); // re-render when the catalogue changes
   const curFolder = uiStore()((s) => s.activeFolder); // re-render when the folder changes
@@ -263,7 +287,7 @@ function WebToolsPanel() {
 
   const cloudOk = cloudReady(api);
   const cfg = cloudConfig(api);
-  const copy = (text) => { try { navigator.clipboard.writeText(text); st.setStatusMsg("Link copied."); } catch { /* no clipboard; the link is still under Open */ } };
+  const copy = (text) => { try { navigator.clipboard.writeText(text); st.setStatusMsg(tr("Link copied.")); } catch { /* no clipboard; the link is still under Open */ } };
   // Only open absolute http(s) links — a schemeless URL would resolve against the
   // app:// origin and open a new app window instead of the system browser.
   const openUrl = (u) => { try { if (/^https?:\/\//i.test(u)) window.open(u, "_blank", "noopener"); } catch { /* nothing to open */ } };
@@ -271,7 +295,8 @@ function WebToolsPanel() {
 
   const mode = draft.mode;
   const count = sourcePhotos().length;
-  const sourceLabel = s.source === "selected" ? "selected photos" : s.source === "all" ? "all (non-rejected)" : "your picks";
+  const sourceLabel = s.source === "selected" ? tr("selected photos") : s.source === "all" ? tr("all (non-rejected)") : tr("your picks");
+  const photos = (n) => tr("{count} photos", { count: n });
 
   // Galleries grouped by folder, newest first within each group (list is already
   // newest-first). Reads from settings; re-renders via the onChange tick above.
@@ -279,7 +304,7 @@ function WebToolsPanel() {
   const groups = [];
   const byFolder = new Map();
   for (const g of galleries) {
-    const key = g.folder || "All Photos";
+    const key = shownFolder(g.folder, tr);
     if (!byFolder.has(key)) { byFolder.set(key, []); groups.push(key); }
     byFolder.get(key).push(g);
   }
@@ -289,82 +314,91 @@ function WebToolsPanel() {
 
   const renderGallery = (g) => {
     const url = cloudShareLink(cfg, g.projectId, g.token);
-    const decision = g.lastInfo
-      ? `${g.lastInfo.client || "Client"}: ${decisionSummary(g.lastInfo.counts)}${g.lastInfo.note ? ` — “${g.lastInfo.note}”` : ""}`
-      : canApplyDecisions(api, g) ? "Awaiting client decision…" : "Client decisions can't be applied to this older gallery";
+    const decided = g.lastInfo && {
+      client: g.lastInfo.client || tr("Client"),
+      summary: decisionSummary(g.lastInfo.counts, tr),
+      note: g.lastInfo.note,
+    };
+    const decision = decided
+      ? decided.note ? tr("{client}: {summary} — “{note}”", decided) : tr("{client}: {summary}", decided)
+      : canApplyDecisions(api, g) ? tr("Awaiting client decision…") : tr("Client decisions can't be applied to this older gallery");
     return h(Card, { key: g.projectId },
       h(Stack, { gap: 6 },
         h(Row, { gap: 6 },
           h("span", { style: { flex: 1, fontWeight: 600, wordBreak: "break-word" } }, g.title),
-          h(Badge, null, g.kind === "public" ? "Public" : "Proofing")),
-        g.count > 0 ? h("div", { style: secondary }, photoCount(g.count)) : null,
+          h(Badge, null, g.kind === "public" ? tr("Public") : tr("Proofing"))),
+        g.count > 0 ? h("div", { style: secondary }, photos(g.count)) : null,
         url
           ? h(React.Fragment, null,
               h("div", { style: linkStyle }, displayLink(url)),
               h(Row, { gap: 6, wrap: true },
-                h(Button, { variant: "primary", size: "sm", onClick: () => openUrl(url) }, "Open"),
-                h(Button, { size: "sm", onClick: () => copy(url), title: g.token ? "Copy the client's link, with their access token" : "Copy the gallery's link" }, "Copy"),
+                h(Button, { variant: "primary", size: "sm", onClick: () => openUrl(url) }, tr("Open")),
+                h(Button, { size: "sm", onClick: () => copy(url), title: g.token ? tr("Copy the client's link, with their access token") : tr("Copy the gallery's link") }, tr("Copy")),
                 h("span", { style: { marginLeft: "auto" } },
                   h(Button, {
                     variant: "ghost", size: "sm", onClick: () => st.unpublish(g),
-                    title: "Delete this gallery from the web: its link stops working",
-                  }, "Remove"))))
-          : h("div", { style: { color: warningColour(t) } }, "Add your Worker URL + key to get the link."),
+                    title: tr("Delete this gallery from the web: its link stops working"),
+                  }, tr("Remove")))))
+          : h("div", { style: { color: warningColour(t) } }, tr("Add your Worker URL + key to get the link.")),
         g.kind === "proofing" ? h("div", { style: secondary }, decision) : null));
   };
 
   return (
     <div className={TEXT_SM} style={{ color: t.textPrimary }}>
-      <Panel title="Status">
+      <Panel id="Status" title={tr("Status")}>
         <Row gap={6}>
           <ColourMark colour={connColor(conn.state, t)} filled={conn.state === "ok"} />
-          <span style={{ flex: 1, ...secondary }}>{conn.ok ? "Ready to publish" : conn.message}</span>
-          <Button variant="ghost" size="sm" onClick={openSetup} title={setupTitle(conn.state)}>Set up</Button>
+          <span style={{ flex: 1, ...secondary }}>{conn.ok ? tr("Ready to publish") : tr(conn.message, conn.values)}</span>
+          <Button variant="ghost" size="sm" onClick={openSetup} title={setupTitle(conn.state, tr)}>{tr("Set up")}</Button>
         </Row>
       </Panel>
 
-      <Panel title="New gallery">
+      <Panel id="New gallery" title={tr("New gallery")}>
         <Stack gap={8}>
           <SegmentedControl
             value={mode}
             onChange={(v) => st.setDraft({ mode: v })}
             options={[
-              { value: "proofing", label: "Proofing", title: "Client picks/rejects come back to you" },
-              { value: "public", label: "Public", title: "A public portfolio gallery (no client review), rendered at your export resolution and quality (Preferences ▸ Export)" },
+              { value: "proofing", label: tr("Proofing"), title: tr("Client picks/rejects come back to you") },
+              { value: "public", label: tr("Public"), title: tr("A public portfolio gallery (no client review), rendered at your export resolution and quality (Preferences ▸ Export)") },
             ]}
           />
-          <TextInput key={`title-${formKey}`} placeholder="Gallery title" value={draft.title} onChange={(v) => st.setDraft({ title: v })} />
+          <TextInput key={`title-${formKey}`} placeholder={tr("Gallery title")} value={draft.title} onChange={(v) => st.setDraft({ title: v })} />
           {mode === "proofing" && (
             <React.Fragment>
-              <TextInput key={`client-${formKey}`} placeholder="Client name" value={draft.clientName} onChange={(v) => st.setDraft({ clientName: v })} />
-              <TextInput key={`email-${formKey}`} placeholder="Client email (optional)" value={draft.clientEmail} onChange={(v) => st.setDraft({ clientEmail: v })} />
+              <TextInput key={`client-${formKey}`} placeholder={tr("Client name")} value={draft.clientName} onChange={(v) => st.setDraft({ clientName: v })} />
+              <TextInput key={`email-${formKey}`} placeholder={tr("Client email (optional)")} value={draft.clientEmail} onChange={(v) => st.setDraft({ clientEmail: v })} />
             </React.Fragment>
           )}
           <div style={secondary}>
-            Source: <b>{sourceLabel}</b>
-            {s.source !== "selected" && <React.Fragment> in <b>{folderLabel(curFolder)}</b></React.Fragment>}
-            {` — ${photoCount(count)}`}
+            {withParts(s.source === "selected" ? tr("Source: {source} — {photos}") : tr("Source: {source} in {folder} — {photos}"), {
+              source: <b>{sourceLabel}</b>,
+              folder: <b>{shownFolder(folderLabel(curFolder), tr)}</b>,
+              photos: photos(count),
+            })}
           </div>
           <Button variant="primary" full disabled={busy || !conn.ok || !count} onClick={() => st.publish()}>
-            {busy ? busyLabel(progress, cancelling) : `Publish ${mode === "public" ? "portfolio" : "proofing"} · ${photoCount(count)}`}
+            {busy
+              ? busyLabel(progress, cancelling, tr)
+              : mode === "public" ? tr("Publish portfolio · {photos}", { photos: photos(count) }) : tr("Publish proofing · {photos}", { photos: photos(count) })}
           </Button>
           {busy && (
             <Row gap={6}>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <ProgressBar
-                  label={busyLabel(progress, cancelling)}
+                  label={busyLabel(progress, cancelling, tr)}
                   indeterminate={cancelling || !progress || progress.done === 0}
                   value={progress && progress.total ? progress.done / progress.total : 0}
                 />
               </div>
-              <Button size="sm" disabled={cancelling} onClick={() => st.cancel()} title="Stop the publish once the photo in hand is done; anything already uploaded is taken down">Cancel</Button>
+              <Button size="sm" disabled={cancelling} onClick={() => st.cancel()} title={tr("Stop the publish once the photo in hand is done; anything already uploaded is taken down")}>{tr("Cancel")}</Button>
             </Row>
           )}
         </Stack>
       </Panel>
 
       {galleries.length > 0 && (
-        <Panel title="Your galleries">
+        <Panel id="Your galleries" title={tr("Your galleries")}>
           <Stack gap={8}>
             {groups.map((folder) => (
               <React.Fragment key={folder}>
@@ -376,14 +410,14 @@ function WebToolsPanel() {
         </Panel>
       )}
 
-      <Panel title="Client decisions">
+      <Panel id="Client decisions" title={tr("Client decisions")}>
         <Stack gap={8}>
           <Row gap={6}>
-            <Button size="sm" disabled={!cloudOk} onClick={() => st.checkNow()} title="Every gallery is also checked for client replies automatically">Check now</Button>
+            <Button size="sm" disabled={!cloudOk} onClick={() => st.checkNow()} title={tr("Every gallery is also checked for client replies automatically")}>{tr("Check now")}</Button>
           </Row>
           {lastApplied && (
             <div style={secondary}>
-              Last: {lastApplied.client || "client"} → “{lastApplied.title}”
+              {tr("Last: {client} → “{title}”", { client: lastApplied.client || tr("client"), title: lastApplied.title })}
               {lastApplied.note ? <div style={{ fontStyle: "italic", marginTop: "3px" }}>“{lastApplied.note}”</div> : null}
             </div>
           )}
@@ -412,7 +446,8 @@ function withBoundary(Comp, label) {
       if (!this.state.err) return React.createElement(Comp, this.props);
       const t = api.ui.tokens;
       return React.createElement("div", { className: TEXT_SM, style: { padding: "12px", color: t.textPrimary } },
-        React.createElement("div", { style: { color: dangerColour(t), marginBottom: "6px" } }, `Web Tools ${label} error — please report this:`),
+        React.createElement("div", { style: { color: dangerColour(t), marginBottom: "6px" } },
+          label === "panel" ? api.i18n.t("Web Tools panel error — please report this:") : api.i18n.t("Web Tools settings error — please report this:")),
         React.createElement("pre", { style: { whiteSpace: "pre-wrap", color: t.textSecondary } },
           String((this.state.err && this.state.err.message) || this.state.err)));
     }

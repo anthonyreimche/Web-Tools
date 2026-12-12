@@ -7,6 +7,8 @@ import { test, mock } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { fakeI18n, locale } from "./fake-i18n.js";
+import { sourceKeys } from "./locale-keys.js";
 
 const entry = fileURLToPath(new URL("../src/index.jsx", import.meta.url));
 
@@ -104,7 +106,10 @@ function fakeSecrets() {
   };
 }
 
-function fakeApi(settings = {}, { photos = [], selectedIds = new Set(), activeFolder = null, renderPhotos, confirmAnswer = true, olderCore = false } = {}) {
+/** What every stand-in host's api.i18n was asked for, over the whole file. */
+const everAsked = [];
+
+function fakeApi(settings = {}, { photos = [], selectedIds = new Set(), activeFolder = null, renderPhotos, confirmAnswer = true, olderCore = false, language, messages } = {}) {
   const React = fakeReact();
   const kitNames = ["Button", "TextInput", "SegmentedControl", "ProgressBar", "Badge", "Field", "Select",
     "NumberInput", "Section", "Card", "Stack", "Row", "ColourMark"];
@@ -124,8 +129,11 @@ function fakeApi(settings = {}, { photos = [], selectedIds = new Set(), activeFo
   const values = new Map(Object.entries(settings));
   const listeners = new Set();
   const registered = {};
+  const { i18n, asked } = fakeI18n({ language, messages });
+  everAsked.push(asked);
   const api = {
     react: React,
+    i18n,
     ui,
     components: { Panel },
     secrets: fakeSecrets(),
@@ -150,7 +158,7 @@ function fakeApi(settings = {}, { photos = [], selectedIds = new Set(), activeFo
     registerPanel: (p) => { registered.panel = p.component; },
     registerSettings: (s) => { registered.settings = s.component; },
   };
-  return { api, React, registered, values, confirms };
+  return { api, React, registered, values, confirms, asked };
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -824,4 +832,45 @@ test("the Status line names only the missing setting", async () => {
       assert.equal(text([status]).replace("Set up", ""), said);
     });
   }
+});
+
+test("the panel, Preferences and the status line follow the interface's language", async () => {
+  const fr = locale("fr");
+  const galleries = [{ projectId: "prf-1", kind: "proofing", title: "Coast", token: "t", folder: "", count: 1, appliedAt: "", lastInfo: null }];
+  await withExtension({ ...ready, galleries }, async ({ React, registered }) => {
+    let tree = await settle(React, registered.panel);
+    const titles = find(tree, (n) => n.type === "Panel").map((n) => [n.props.id, n.props.title]);
+    assert.deepEqual(titles, [
+      ["Status", fr.Status], ["New gallery", fr["New gallery"]], ["Your galleries", fr["Your galleries"]], ["Client decisions", fr["Client decisions"]],
+    ]);
+    assert.match(text(tree), new RegExp(fr["Ready to publish"]));
+    assert.ok(button(tree, "Publier l'épreuvage · 1 photo"), "the Publish button counts in French");
+    assert.match(text(tree), /Source : vos photos retenues dans photos-cur — 1 photo/);
+    await button(tree, fr["Check now"]).props.onClick();
+    tree = await settle(React, registered.panel);
+    assert.match(text(tree), new RegExp(fr["No new client decisions yet."]));
+
+    React.remount();
+    const prefs = await settle(React, registered.settings);
+    assert.match(text(prefs), new RegExp(fr["Connected to your Worker"]));
+    const fields = find(prefs, (n) => n.type === "Field" && n.props.label).map((n) => n.props.label);
+    assert.ok(fields.includes(fr["Write key"]) && !fields.includes("Write key"), fields.join(" | "));
+  }, { photos: [photo("a")], activeFolder: "", language: "fr", messages: fr });
+});
+
+test("a connection message with a value is filled in the language in use", async () => {
+  const de = locale("de");
+  globalThis.fetch = async () => new Response("{}", { status: 503 });
+  await withExtension(ready, async ({ React, registered }) => {
+    const tree = await settle(React, registered.panel);
+    assert.match(text(tree), /Worker hat 503 zurückgegeben/);
+  }, { keepFetch: true, language: "de", messages: de });
+});
+
+// Last, so it sees what every test above asked for.
+test("everything the panel and Preferences asked for, in every test here, is a key the locale files have", () => {
+  const keys = sourceKeys();
+  const asked = new Set(everAsked.flatMap((set) => [...set]));
+  assert.ok(asked.size > 60, `only ${asked.size} keys were asked for`);
+  assert.deepEqual([...asked].filter((k) => !keys.has(k)), []);
 });
